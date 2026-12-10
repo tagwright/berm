@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -34,9 +35,22 @@ import (
 )
 
 func main() {
-	if err := newRootCmd().Execute(); err != nil {
-		os.Exit(1)
+	os.Exit(run(os.Args[1:], os.Stderr))
+}
+
+// run executes one berm command line and returns the process exit code. A
+// command error is printed to errW before the nonzero return: the root command
+// silences cobra's own error output, so without this a startup failure (a bad
+// berm.yml, an unreachable runtime) exits 1 with an empty log, and a container
+// restart loop gives the operator nothing to read.
+func run(args []string, errW io.Writer) int {
+	root := newRootCmd()
+	root.SetArgs(args)
+	if err := root.Execute(); err != nil {
+		fmt.Fprintf(errW, "error: %v\n", err)
+		return 1
 	}
+	return 0
 }
 
 // newRootCmd builds the berm command tree. Cobra gives the root a "--version"
