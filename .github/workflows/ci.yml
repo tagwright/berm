@@ -50,8 +50,8 @@ jobs:
     container: golang:1.25.14
     env:
       GOPRIVATE: github.com/tagwright/*
-      SOPS_VERSION: 3.9.4
-      SOPS_SHA256: 5488e32bc471de7982ad895dd054bbab3ab91c417a118426134551e9626e4e85
+      SOPS_VERSION: 3.13.3
+      SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
       AGE_VERSION: 1.2.1
       AGE_SHA256: 7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50
     steps:
