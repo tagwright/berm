@@ -79,7 +79,9 @@ own declared secrets, delivers them to tmpfs, sets any acknowledged env, and exe
 the real process. It is the only mode that can deliver env.
 
 The daemon listens on a socket in a dedicated shared volume, kept separate from
-the app's own `/run/berm` tmpfs where delivered files land:
+the app's own `/run/berm` tmpfs where delivered files land. This client socket
+serves fetch requests only, and it refuses a hook request, so an app on the
+shared volume cannot present another container's config:
 
 ```yaml
   berm:
@@ -180,8 +182,17 @@ against the create the hook is blocking (found live). The daemon still validates
 the presented config against `berm.yml`: service scoping, ref shape, owner plus
 grants, and files-only. Hook mode cannot set an env var, so point the app at the
 file explicitly with the `_FILE` env var (the auto-set pointer is an env var and so
-is unavailable in hook mode). The daemon binds its socket to the host `/run/berm`
-so the host-side hook can reach it at `berm-hook`'s default `/run/berm/berm.sock`.
+is unavailable in hook mode).
+
+The daemon serves hook requests only on a separate hook socket, which it opens
+when started with `--hook-socket` and binds to the host `/run/berm-hook`, so the
+host-side hook reaches it at `berm-hook`'s default `/run/berm-hook/berm-hook.sock`.
+The client socket refuses a hook request. Keep `/run/berm-hook` host-only: the
+hook request presents a container's config rather than proving it, so anything
+that can reach the hook socket can ask for any hook-mode container's secrets.
+Never mount it into an app, and never place it in a directory or volume an app
+shares. A daemon started without `--hook-socket` serves no hook request at all,
+which is right for a client-mode or volume-mode deploy.
 
 ### Volume mode (both runtimes, no image change)
 

@@ -5,15 +5,18 @@
 # berm-enabled container before PID 1. The app image is UNCHANGED: no client
 # binary, no entrypoint wrap. Files only, env is refused in hook mode.
 #
-# Run with podman-compose. The daemon binds its listen socket to the host path
-# /run/berm/berm.sock so the host-side hook (which runs in the host mount
-# namespace) can reach it at berm-hook's default socket path.
+# Run with podman-compose. The daemon serves hook requests only on its hook
+# socket, bound to the host path /run/berm-hook/berm-hook.sock so the host-side
+# hook can reach it at berm-hook's default socket path. Never mount
+# /run/berm-hook into an app container: whatever can reach the hook socket can
+# present any container's berm.* config and receive that container's secrets.
 
 services:
   berm:
     image: ghcr.io/tagwright/berm:00.01.00b1
-    # Default socket path /run/berm/berm.sock, bound to the host /run/berm below.
-    command: ["daemon", "--config", "/etc/berm/berm.yml"]
+    # The hook socket is off unless --hook-socket names it. Its directory is
+    # bound to the host below.
+    command: ["daemon", "--config", "/etc/berm/berm.yml", "--hook-socket", "/run/berm-hook/berm-hook.sock"]
     pid: host
     network_mode: none
     security_opt:
@@ -26,9 +29,9 @@ services:
       - ./secrets/sources:/var/lib/berm/sources:ro
       # The age key, daemon only, provisioned by SOPS at deploy (see ../README.md).
       - ./secrets/age:/run/berm/age:ro
-      # Bind /run/berm to the host so the daemon socket at /run/berm/berm.sock is
-      # reachable by the host-side hook. The age key mount above sits under it.
-      - /run/berm:/run/berm
+      # Bind the hook socket's directory to the host so the host-side hook can
+      # reach it. Host-only: no app container mounts this path.
+      - /run/berm-hook:/run/berm-hook
       - berm-state:/var/lib/berm
     environment:
       BERM_SOURCES_ROOT: /var/lib/berm/sources

@@ -6,17 +6,23 @@ plaintext. That is unavoidable and acceptable: the socket is local, the request
 is trusted or peer-authenticated per the two request types below, and the bytes
 never touch persistent disk on either side.
 
-There are two request types, with two deliberately different trust models:
+There are two request types, with two deliberately different trust models, and
+each is served on its own socket:
 
-- The **fetch request** (client mode) carries no body. The daemon derives the
-  caller's identity from the socket's own kernel-attested `SO_PEERCRED`, walks it
-  to the caller's container, resolves that container's plan, and returns exactly
-  its secrets. A client cannot ask for another container's secrets, because it
-  presents no id at all: identity is proven by the kernel, not asserted by the
-  client.
+- The **fetch request** (client mode) carries no body and is served only on the
+  client socket (`--socket`, default `/run/berm/berm.sock`), the one shared with
+  app containers. The daemon derives the caller's identity from the socket's own
+  kernel-attested `SO_PEERCRED`, walks it to the caller's container, resolves
+  that container's plan, and returns exactly its secrets. A client cannot ask for
+  another container's secrets, because it presents no id at all: identity is
+  proven by the kernel, not asserted by the client.
 - The **hook request** (hook mode) carries an OCI container id AND the
-  container's OCI annotations. It comes from the OCI pre-start hook, a trusted,
-  privileged host-side injector the operator installs via Podman's `hooks_dir`.
+  container's OCI annotations, and is served only on the hook socket
+  (`--hook-socket`, off unless set, conventionally
+  `/run/berm-hook/berm-hook.sock`). It comes from the OCI pre-start hook, a
+  trusted, privileged host-side injector the operator installs via Podman's
+  `hooks_dir`, and the hook socket is the boundary of that trust: the operator
+  binds it to a host path no app container can reach.
   The hook has no peer container identity of its own, so it presents the id and
   the container's own config annotations (the `berm.*` keys the runtime handed it
   in the OCI state). The daemon resolves from those presented annotations rather
@@ -59,7 +65,11 @@ drive an unbounded allocation.
 
 A version mismatch on either side is a hard, loud error, never a best-effort
 parse. The daemon reads the header with `wire.ReadRequestHeader`, which returns
-the request type, and dispatches: a fetch request runs the peer-auth path (no
+the request type, and first checks that the socket the connection arrived on
+serves that type. A request on the wrong socket (a hook request on the client
+socket, or a fetch request on the hook socket) gets the error response
+`request type not served on this socket` before any more of the frame is
+parsed. Otherwise it dispatches: a fetch request runs the peer-auth path (no
 more bytes to read), a hook request is followed by `wire.ReadHookBody` for the
 container id.
 
@@ -145,17 +155,19 @@ manifest instead of setting it.
 
 ## Handling on each side
 
-- Daemon: `wire.ReadRequestHeader` to learn the request type, then either the
-  peer-auth path (fetch) with `delivery.BuildBundle(...)`, or `wire.ReadHookBody`
-  plus `hookd.Handler.Handle(...)` (hook). Then `wire.EncodeBundle` (or
+- Daemon: `wire.ReadRequestHeader` to learn the request type, refuse it unless
+  the socket it arrived on serves that type, then either the peer-auth path
+  (fetch, client socket) with `delivery.BuildBundle(...)`, or `wire.ReadHookBody`
+  plus `hookd.Handler.Handle(...)` (hook, hook socket). Then `wire.EncodeBundle` (or
   `wire.WriteError`), then `bundle.Destroy()`. The secret bytes stream from their
   locked buffers straight onto the connection.
 - Client: `wire.WriteRequest`, then `wire.ReadResponse`, which decodes secret
   payloads directly into fresh locked buffers. The client applies files and
   sets env, then `bundle.Destroy()` zeroizes every secret buffer (the exec form
   does this in the instant before `execve`).
-- Hook (`berm-hook`): parse the OCI state from stdin, `wire.WriteHookRequest`
-  with the container id and the state's annotations, then `wire.ReadResponse`. It
+- Hook (`berm-hook`): parse the OCI state from stdin, connect to the hook
+  socket, `wire.WriteHookRequest` with the container id and the state's
+  annotations, then `wire.ReadResponse`. It
   writes the bundle's files into the container's own mount namespace before PID 1
   (under the container rootfs at the createContainer stage) and `bundle.Destroy()`s.
   A hook bundle carries files and a manifest only, never env.

@@ -6,34 +6,95 @@ package daemon
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/tagwright/berm/internal/delivery"
 	"github.com/tagwright/berm/internal/resolve"
 	"github.com/tagwright/berm/internal/wire"
 )
 
-// server is the berm unix-socket server. It accepts connections, reads one
-// request frame per connection, and dispatches: a fetch request runs the
-// peer-authenticated client path, a hook request runs the trusted-injector hook
-// path. One goroutine per connection, all cancellable through the serve context,
-// clean shutdown on close.
+// socketRole is which of the daemon's two sockets a connection arrived on. The
+// two carry different trust models, so each serves exactly one request type:
+//
+//   - The client socket is shared with app containers (in client mode the
+//     operator mounts it into every app). It serves only the fetch request,
+//     whose caller identity comes from the kernel (SO_PEERCRED), never from the
+//     request.
+//   - The hook socket is reached only by the host-side OCI hook, at a path the
+//     operator never shares with an app. It serves only the hook request, which
+//     presents a container id and that container's annotations, and is trusted
+//     because only the host hook can reach the socket.
+//
+// A hook request on the client socket is refused. Serving it would let any
+// container on the shared socket present another service's berm.name and
+// receive that service's secrets.
+type socketRole int
+
+const (
+	roleClient socketRole = iota
+	roleHook
+)
+
+func (r socketRole) String() string {
+	switch r {
+	case roleClient:
+		return "client"
+	case roleHook:
+		return "hook"
+	default:
+		return "unknown"
+	}
+}
+
+// admits is the daemon's socket policy: the client socket serves fetch requests
+// only and the hook socket serves hook requests only. Anything else is refused.
+func admits(role socketRole, rt wire.RequestType) bool {
+	switch role {
+	case roleClient:
+		return rt == wire.RequestFetch
+	case roleHook:
+		return rt == wire.RequestHook
+	default:
+		return false
+	}
+}
+
+// server is the berm unix-socket server. It accepts connections on the client
+// socket and, when configured, the hook socket, reads one request frame per
+// connection, and dispatches it if the socket it arrived on serves that request
+// type: a fetch request runs the peer-authenticated client path, a hook request
+// runs the trusted-injector hook path. One goroutine per connection, all
+// cancellable through the serve context, clean shutdown on close.
 type server struct {
-	d  *Daemon
-	ln *net.UnixListener
+	d *Daemon
+
+	// admit is the socket policy consulted for every request. New sets it to
+	// admits. It is a field so the trust-model guard test can wire in the
+	// unpatched dispatch and prove the guard catches it.
+	admit func(socketRole, wire.RequestType) bool
+
+	lns []roleListener
 
 	mu    sync.Mutex
 	conns map[*net.UnixConn]struct{}
 }
 
-// listen binds the berm socket at path with tight permissions. The parent
-// directory is created 0700 and the socket itself is chmod 0600, so only a
-// process the operator granted socket access (the container's own uid, or root)
-// can connect. A stale socket file from a previous run is removed first.
-func (s *server) listen(path string) error {
+// roleListener is one bound socket and the role it serves.
+type roleListener struct {
+	ln   *net.UnixListener
+	role socketRole
+}
+
+// listen binds a berm socket at path for role, with tight permissions. The
+// parent directory is created 0700 and the socket itself is chmod 0600, so only
+// a process the operator granted socket access (the container's own uid, or
+// root) can connect. A stale socket file from a previous run is removed first.
+func (s *server) listen(path string, role socketRole) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -54,25 +115,47 @@ func (s *server) listen(path string) error {
 		ln.Close()
 		return err
 	}
-	s.ln = ln
-	s.conns = map[*net.UnixConn]struct{}{}
+	s.mu.Lock()
+	s.lns = append(s.lns, roleListener{ln: ln, role: role})
+	if s.conns == nil {
+		s.conns = map[*net.UnixConn]struct{}{}
+	}
+	s.mu.Unlock()
 	return nil
 }
 
-// serve runs the accept loop until ctx is cancelled or the listener closes. Each
-// accepted connection is handled on its own goroutine. A cancelled context makes
-// the loop exit cleanly rather than treat the close-induced accept error as a
-// failure.
+// serve runs one accept loop per bound socket until ctx is cancelled or the
+// listeners close, then waits for every in-flight connection.
 func (s *server) serve(ctx context.Context) {
+	s.mu.Lock()
+	lns := append([]roleListener(nil), s.lns...)
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, l := range lns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.acceptLoop(ctx, l)
+		}()
+	}
+	wg.Wait()
+}
+
+// acceptLoop accepts connections on one socket. Each accepted connection is
+// handled on its own goroutine, tagged with the socket's role. A cancelled
+// context makes the loop exit cleanly rather than treat the close-induced
+// accept error as a failure.
+func (s *server) acceptLoop(ctx context.Context, l roleListener) {
 	var wg sync.WaitGroup
 	for {
-		conn, err := s.ln.AcceptUnix()
+		conn, err := l.ln.AcceptUnix()
 		if err != nil {
 			select {
 			case <-ctx.Done():
 			default:
 				if !errors.Is(err, net.ErrClosed) {
-					s.d.log.Error("accept failed", "err", err.Error())
+					s.d.log.Error("accept failed", "socket", l.role.String(), "err", err.Error())
 				}
 			}
 			wg.Wait()
@@ -84,22 +167,22 @@ func (s *server) serve(ctx context.Context) {
 			defer wg.Done()
 			defer s.untrack(conn)
 			defer conn.Close()
-			s.handle(ctx, conn)
+			s.handle(ctx, conn, l.role)
 		}()
 	}
 }
 
-// close shuts the listener and every live connection, unblocking the accept
-// loop and any in-flight read. The socket file is removed.
+// close shuts every listener and every live connection, unblocking the accept
+// loops and any in-flight read.
 func (s *server) close() {
-	if s.ln != nil {
-		s.ln.Close()
-	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, l := range s.lns {
+		l.ln.Close()
+	}
 	for c := range s.conns {
 		c.Close()
 	}
-	s.mu.Unlock()
 }
 
 func (s *server) track(c *net.UnixConn) {
@@ -114,14 +197,22 @@ func (s *server) untrack(c *net.UnixConn) {
 	s.mu.Unlock()
 }
 
-// handle reads and dispatches one request on conn. It reads the frame header
-// first, then runs the fetch or hook path. Any protocol-level error is logged
-// and the connection dropped; a resolve or delivery error is reported to the
-// client as a scrubbed WriteError and alerted through the sink.
-func (s *server) handle(ctx context.Context, conn *net.UnixConn) {
+// handle reads and dispatches one request on conn, which arrived on a socket of
+// the given role. It reads the frame header first and refuses a request type
+// the socket does not serve before reading anything else, so a hook frame on
+// the client socket never reaches the hook path. Any protocol-level error is
+// logged and the connection dropped; a resolve or delivery error is reported to
+// the client as a scrubbed WriteError and alerted through the sink.
+func (s *server) handle(ctx context.Context, conn *net.UnixConn, role socketRole) {
 	rt, err := wire.ReadRequestHeader(conn)
 	if err != nil {
-		s.d.log.Warn("bad request header", "err", err.Error())
+		s.d.log.Warn("bad request header", "socket", role.String(), "err", err.Error())
+		return
+	}
+	if !s.admit(role, rt) {
+		s.d.log.Warn("request refused: this socket does not serve its type",
+			"socket", role.String(), "request", requestName(rt))
+		refuseAndDrain(conn, "request type not served on this socket")
 		return
 	}
 	switch rt {
@@ -129,6 +220,38 @@ func (s *server) handle(ctx context.Context, conn *net.UnixConn) {
 		s.handleFetch(ctx, conn)
 	case wire.RequestHook:
 		s.handleHook(ctx, conn)
+	}
+}
+
+// refuseDrainLimit and refuseDrainTimeout bound how much of a refused request
+// the daemon reads and discards, and for how long, before it closes the
+// connection.
+const (
+	refuseDrainLimit   = 64 << 10
+	refuseDrainTimeout = 2 * time.Second
+)
+
+// refuseAndDrain sends a refusal for a request whose body was never read, then
+// closes the write side and discards what the peer is still sending, bounded in
+// bytes and time. A peer that writes its whole request before reading (berm-hook
+// does) then reads the refusal reason instead of failing on a broken pipe. The
+// discarded bytes are never parsed.
+func refuseAndDrain(conn *net.UnixConn, reason string) {
+	_ = wire.WriteError(conn, reason)
+	_ = conn.CloseWrite()
+	_ = conn.SetReadDeadline(time.Now().Add(refuseDrainTimeout))
+	_, _ = io.CopyN(io.Discard, conn, refuseDrainLimit)
+}
+
+// requestName is a log token for a request type.
+func requestName(rt wire.RequestType) string {
+	switch rt {
+	case wire.RequestFetch:
+		return "fetch"
+	case wire.RequestHook:
+		return "hook"
+	default:
+		return "unknown"
 	}
 }
 
@@ -187,11 +310,13 @@ func (s *server) handleFetch(ctx context.Context, conn *net.UnixConn) {
 	s.recordFromBundleManifest(id.ContainerID, bundle)
 }
 
-// handleHook runs the trusted-injector hook path. It reads the presented
-// container id and the container's OCI annotations, and asks the hook handler to
-// derive the identity, validate, resolve, and build that container's file bundle
-// from those annotations (no runtime inspect: that would deadlock against the
-// create the pre-start hook is blocking). A not-enabled or not-hook-mode
+// handleHook runs the trusted-injector hook path, reached only from the hook
+// socket (see admits). It reads the presented container id and the container's
+// OCI annotations, and asks the hook handler to derive the identity, validate,
+// resolve, and build that container's file bundle from those annotations (no
+// runtime inspect: that would deadlock against the create the pre-start hook is
+// blocking). The annotations are taken as given because only the host hook can
+// reach the hook socket. A not-enabled or not-hook-mode
 // container is a clean skip (logged, no alert); a validation error is
 // skip-and-alert; a built bundle is serialized and recorded.
 func (s *server) handleHook(ctx context.Context, conn *net.UnixConn) {

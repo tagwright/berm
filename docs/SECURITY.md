@@ -101,6 +101,19 @@ owner plus grants, files-only). The hook is a trusted, privileged host-side inje
 the operator installs, so the trust boundary is the operator's control of the host,
 which is where it already sits.
 
+That boundary is enforced by a separate socket. The daemon serves the hook request
+only on its hook socket, which it opens only when the operator names one with
+`--hook-socket` and which the operator binds to a host path no app container
+mounts. The client socket, the one shared with apps, serves the fetch request only
+and refuses a hook request before reading its body. Without that split, any
+container on the shared client socket could send a hook request naming another
+service and receive that service's secrets, because a hook request's identity is
+presented, not proven. The split is a committed guard test
+(`TestGuardSocketTrustModelsStayDistinct`) with a negative fixture that wires the
+old single-socket dispatch back in and shows the guard fail. The one deploy rule
+that keeps it true: never mount the hook socket, or a directory holding it, into
+an app container.
+
 ## The evidence
 
 These are not assertions. The integration harness proves them live against real

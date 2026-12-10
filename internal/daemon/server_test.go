@@ -42,31 +42,40 @@ func (s *syncBuffer) String() string {
 }
 
 // testDaemon builds a daemon wired with the given runtime, opener, config,
-// authenticator, and sink, listening on a temp socket, with a captured log. It
-// returns the daemon, the socket path, the log buffer, and starts serving until
-// the returned cancel is called.
-func testDaemon(t *testing.T, rt runtime.Runtime, opener delivery.Opener, cfg *config.Config, auth Authenticator, sink Sink) (*Daemon, string, *syncBuffer, context.CancelFunc) {
+// authenticator, and sink, listening on a temp client socket and a separate temp
+// hook socket (d.hookSockPath), with a captured log. It returns the daemon, the
+// client socket path, the log buffer, and starts serving until the returned
+// cancel is called. Each opt runs on the built daemon before it starts serving.
+func testDaemon(t *testing.T, rt runtime.Runtime, opener delivery.Opener, cfg *config.Config, auth Authenticator, sink Sink, opts ...func(*Daemon)) (*Daemon, string, *syncBuffer, context.CancelFunc) {
 	t.Helper()
 	logBuf := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 
 	sock := filepath.Join(t.TempDir(), "berm.sock")
+	hookSock := filepath.Join(t.TempDir(), "berm-hook.sock")
 	d, err := New(Config{
-		Runtime:    rt,
-		Berm:       cfg,
-		Opener:     opener,
-		Sink:       sink,
-		Auth:       auth,
-		SocketPath: sock,
-		LedgerPath: filepath.Join(t.TempDir(), "ledger.json"),
-		Clock:      func() time.Time { return time.Unix(1735689600, 0).UTC() },
-		Logger:     log,
+		Runtime:        rt,
+		Berm:           cfg,
+		Opener:         opener,
+		Sink:           sink,
+		Auth:           auth,
+		SocketPath:     sock,
+		HookSocketPath: hookSock,
+		LedgerPath:     filepath.Join(t.TempDir(), "ledger.json"),
+		Clock:          func() time.Time { return time.Unix(1735689600, 0).UTC() },
+		Logger:         log,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if err := d.server.listen(sock); err != nil {
+	for _, opt := range opts {
+		opt(d)
+	}
+	if err := d.server.listen(sock, roleClient); err != nil {
 		t.Fatalf("listen: %v", err)
+	}
+	if err := d.server.listen(hookSock, roleHook); err != nil {
+		t.Fatalf("listen hook socket: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go d.server.serve(ctx)
@@ -92,9 +101,9 @@ func dialAndFetch(t *testing.T, sock string) (*wire.Bundle, error) {
 	return wire.ReadResponse(conn)
 }
 
-// dialAndHook connects and sends a hook request for containerID with the
+// dialAndHook connects to sock and sends a hook request for containerID with the
 // container's presented OCI annotations (its berm.* config), the way the trusted
-// pre-start hook does.
+// pre-start hook does. The daemon serves it only on its hook socket.
 func dialAndHook(t *testing.T, sock, containerID string, annotations map[string]string) (*wire.Bundle, error) {
 	t.Helper()
 	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
@@ -227,7 +236,7 @@ func TestServerHookDispatch(t *testing.T) {
 	rt := newFakeRuntime()
 	_ = tlsKey
 
-	_, sock, _, _ := testDaemon(t, rt, opener, cfg, &stubAuth{}, &fakeSink{})
+	d, _, _, _ := testDaemon(t, rt, opener, cfg, &stubAuth{}, &fakeSink{})
 
 	// berm.name identifies the container: the hook has no container name to fall
 	// back on, so hook-mode config is presented as annotations including berm.name.
@@ -237,7 +246,7 @@ func TestServerHookDispatch(t *testing.T) {
 		"berm.delivery":      "hook",
 		"berm.file.tok.from": "TOKEN",
 	}
-	bundle, err := dialAndHook(t, sock, "cid-hookapp", ann)
+	bundle, err := dialAndHook(t, d.hookSockPath, "cid-hookapp", ann)
 	if err != nil {
 		t.Fatalf("hook refused: %v", err)
 	}

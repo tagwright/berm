@@ -10,8 +10,10 @@
 //
 // It is a trusted, privileged host-side component the operator installs via
 // Podman's hooks_dir. Unlike the one-shot client it presents a container id and
-// is not peer-authenticated; the daemon validates that the id has berm labels
-// before it resolves anything.
+// is not peer-authenticated. It connects to the daemon's hook socket, which the
+// operator binds to a host path no app container can reach, and the daemon
+// serves hook requests on that socket only. The daemon validates the presented
+// config against berm.yml before it resolves anything.
 //
 // The binary is deliberately lean: it links only the leaf wire package and the
 // hook helpers, not the daemon's runtime and crypto stack, because a hook runs
@@ -19,7 +21,7 @@
 //
 // Environment:
 //
-//	BERM_SOCK                  daemon socket (default /run/berm/berm.sock)
+//	BERM_SOCK                  daemon hook socket (default /run/berm-hook/berm-hook.sock)
 //	BERM_HOOK_TIMEOUT          fetch deadline (default 30s)
 //	BERM_MANIFEST_PATH         manifest path inside the container (default /run/berm/manifest)
 //	BERM_HOOK_ALLOW_NONTMPFS=1 relax the tmpfs-only rule (testing only)
@@ -140,7 +142,7 @@ reads the container id, fetches that container's file bundle from the berm
 daemon, and writes the files into the container's mount namespace before PID 1.
 
 env:
-  BERM_SOCK             daemon socket path (default /run/berm/berm.sock)
+  BERM_SOCK             daemon hook socket path (default /run/berm-hook/berm-hook.sock)
   BERM_HOOK_TIMEOUT     fetch deadline (default 30s)
   BERM_MANIFEST_PATH    in-container manifest path (default /run/berm/manifest)
 `)

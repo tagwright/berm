@@ -24,9 +24,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,7 +58,8 @@ var (
 	hookdNotHookMode = hookd.ErrNotHookMode
 )
 
-// DefaultSocketPath is the berm listen socket the client and hook connect to.
+// DefaultSocketPath is the client socket berm-client connects to. It serves
+// fetch requests only and is the socket the operator shares with app containers.
 const DefaultSocketPath = "/run/berm/berm.sock"
 
 // DefaultLedgerPath is where the staleness ledger persists. It holds ciphertext
@@ -108,8 +112,15 @@ type Config struct {
 	// per runtime. Empty lets New resolve it from Berm.Globals and the runtime.
 	DefaultDelivery delivery.Mechanism
 
-	// SocketPath is the berm listen socket. Empty uses DefaultSocketPath.
+	// SocketPath is the client socket, shared with app containers. It serves
+	// fetch requests only. Empty uses DefaultSocketPath.
 	SocketPath string
+
+	// HookSocketPath is the hook socket the host-side OCI hook connects to. It
+	// serves hook requests only, and must sit at a path no app container can
+	// reach, never in a directory or volume shared with apps. Empty serves no
+	// hook socket, so every hook request is refused.
+	HookSocketPath string
 
 	// LedgerPath is the staleness ledger file. Empty uses DefaultLedgerPath.
 	LedgerPath string
@@ -162,6 +173,7 @@ type Daemon struct {
 	tracker        *clientTracker
 	defDeliv       delivery.Mechanism
 	sockPath       string
+	hookSockPath   string
 	volRoot        string
 	reconcileEvery time.Duration
 	heartbeatPath  string
@@ -208,6 +220,9 @@ func New(cfg Config) (*Daemon, error) {
 	if sockPath == "" {
 		sockPath = DefaultSocketPath
 	}
+	if err := checkHookSocketApart(sockPath, cfg.HookSocketPath); err != nil {
+		return nil, err
+	}
 	ledgerPath := cfg.LedgerPath
 	if ledgerPath == "" {
 		ledgerPath = DefaultLedgerPath
@@ -245,6 +260,7 @@ func New(cfg Config) (*Daemon, error) {
 		ledger:         ledger,
 		defDeliv:       defDeliv,
 		sockPath:       sockPath,
+		hookSockPath:   cfg.HookSocketPath,
 		volRoot:        volRoot,
 		reconcileEvery: reconcileEvery,
 		heartbeatPath:  heartbeatPath,
@@ -254,7 +270,7 @@ func New(cfg Config) (*Daemon, error) {
 		locks:          newKeyedMutex(),
 	}
 	d.tracker = newClientTracker(context.Background(), timeout, cfg.Sink)
-	d.server = &server{d: d}
+	d.server = &server{d: d, admit: admits}
 	return d, nil
 }
 
@@ -289,11 +305,20 @@ func Run(ctx context.Context, cfg Config) error {
 // scheduler, then blocks until ctx is cancelled, at which point it shuts every
 // piece down cleanly and returns. It is the loop driver behind the Run seam.
 func (d *Daemon) run(ctx context.Context) error {
-	if err := d.server.listen(d.sockPath); err != nil {
+	if err := d.server.listen(d.sockPath, roleClient); err != nil {
 		return err
+	}
+	hookSock := "none"
+	if d.hookSockPath != "" {
+		if err := d.server.listen(d.hookSockPath, roleHook); err != nil {
+			d.server.close()
+			return err
+		}
+		hookSock = d.hookSockPath
 	}
 	d.log.Info("berm daemon started",
 		"socket", d.sockPath,
+		"hook_socket", hookSock,
 		"runtime_default_delivery", string(d.defDeliv))
 
 	var wg sync.WaitGroup
@@ -317,6 +342,35 @@ func (d *Daemon) run(ctx context.Context) error {
 	d.server.close()
 	d.tracker.stop()
 	wg.Wait()
+	return nil
+}
+
+// checkHookSocketApart refuses a hook socket placed where an app that is given
+// the client socket's directory would also reach it: the same path, or anywhere
+// inside the client socket's directory. The client socket's directory is what a
+// client-mode deploy shares with apps (a named volume or a bind of the
+// directory), and a hook socket an app can reach hands that app any hook-mode
+// container's secrets. An empty hookSock (no hook socket) always passes.
+func checkHookSocketApart(clientSock, hookSock string) error {
+	if hookSock == "" {
+		return nil
+	}
+	client, err := filepath.Abs(clientSock)
+	if err != nil {
+		return fmt.Errorf("daemon: client socket path: %w", err)
+	}
+	hook, err := filepath.Abs(hookSock)
+	if err != nil {
+		return fmt.Errorf("daemon: hook socket path: %w", err)
+	}
+	if hook == client {
+		return fmt.Errorf("daemon: the hook socket %s is the client socket; give it its own host-only path", hookSock)
+	}
+	rel, err := filepath.Rel(filepath.Dir(client), hook)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+		return fmt.Errorf("daemon: the hook socket %s is inside the client socket's directory %s, which apps share; give it its own host-only directory",
+			hookSock, filepath.Dir(client))
+	}
 	return nil
 }
 

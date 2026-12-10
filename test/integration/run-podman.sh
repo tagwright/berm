@@ -203,7 +203,7 @@ setup_podman() {
   # On current Podman the built-in hooks_dir default does not reliably include
   # /etc/containers/oci/hooks.d, so set it explicitly (documented in
   # deploy/hook/README.md).
-  docker exec "$PODMAN_HOST" mkdir -p /etc/containers /etc/containers/oci/hooks.d /run/berm /run/podman /opt/berm
+  docker exec "$PODMAN_HOST" mkdir -p /etc/containers /etc/containers/oci/hooks.d /run/berm /run/berm-hook /run/podman /opt/berm
   # k8s-file log driver so `podman logs` is readable in this nested env (the
   # default journald driver has no journal to read here). This is a harness-only
   # concern, not a berm requirement.
@@ -242,6 +242,7 @@ setup_podman() {
     --pid host \
     -v /run/podman/podman.sock:/run/podman/podman.sock:ro \
     -v /run/berm:/run/berm \
+    -v /run/berm-hook:/run/berm-hook \
     -v /opt/berm/sources:/var/lib/berm/sources:ro \
     -v /opt/berm/age:/run/berm/age:ro \
     -v /opt/berm/berm.yml:/etc/berm/berm.yml:ro \
@@ -249,7 +250,8 @@ setup_podman() {
     -e BERM_RUNTIME=podman \
     -e BERM_SOCKET=/run/podman/podman.sock \
     -e BERM_SOURCES_ROOT=/var/lib/berm/sources \
-    "$IMG" daemon --config /etc/berm/berm.yml --socket /run/berm/berm.sock >/dev/null \
+    "$IMG" daemon --config /etc/berm/berm.yml --socket /run/berm/berm.sock \
+      --hook-socket /run/berm-hook/berm-hook.sock >/dev/null \
     || { echo "daemon start failed"; exit 1; }
 
   for i in $(seq 1 40); do dlogs | grep -q "berm daemon started" && break; sleep 0.3; done

@@ -70,10 +70,12 @@ import (
 	"github.com/tagwright/berm/internal/wire"
 )
 
-// DefaultSocket is the daemon socket the hook dials when none is configured. It
-// matches the client default: the daemon exposes one socket for both request
-// types.
-const DefaultSocket = "/run/berm/berm.sock"
+// DefaultSocket is the daemon's hook socket the hook dials when none is
+// configured. It is not the client socket: the daemon serves hook requests only
+// on a separate socket the operator binds to the host for the hook and never
+// shares with an app container (the daemon's --hook-socket), and refuses them on
+// the client socket.
+const DefaultSocket = "/run/berm-hook/berm-hook.sock"
 
 // DefaultTimeout bounds the whole fetch so a hook cannot hang a container start
 // forever waiting on an unresponsive daemon.

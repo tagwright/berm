@@ -50,7 +50,9 @@ and locked memory. The age key lives only with the daemon and never inside any
 container. A compromised container can reach only its own declared secrets: it
 cannot obtain the age key, and it cannot obtain another container's secrets.
 There is no read-back API. Identity is proven by the kernel (`SO_PEERCRED` walked
-to the caller's container), not asserted by the caller.
+to the caller's container), not asserted by the caller. The one request that
+presents an identity, the Podman hook's, is served only on a separate hook socket
+that only the host-side hook can reach, never on the socket apps share.
 
 The beta version scheme is a deliberate trust posture for a secrets daemon, not
 a signal of an unfinished tool.

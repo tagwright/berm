@@ -56,10 +56,19 @@ block. The berm **labels** the daemon reads for delivery (`berm.enable`,
 a hook-mode container carries `berm.enable` in both places: as an annotation for
 the trigger and as a label (with the rest of the `berm.*` config) for the daemon.
 
-The hook connects to the daemon at its default socket `/run/berm/berm.sock`,
-which the daemon service below binds to a host path, so the host-side hook can
-reach it (at the createContainer stage the hook's `/` is still the host root, so
-this host path resolves). No hook env is needed.
+The hook connects to the daemon's hook socket at its default
+`/run/berm-hook/berm-hook.sock`. The daemon serves hook requests only on that
+socket, which it opens when started with `--hook-socket`, and refuses them on its
+client socket. The daemon service below binds the socket's directory to the same
+host path, so the host-side hook can reach it (at the createContainer stage the
+hook's `/` is still the host root, so this host path resolves). No hook env is
+needed.
+
+Keep `/run/berm-hook` host-only. The hook request presents a container's own
+`berm.*` config and the daemon takes it as given, so anything that can reach the
+hook socket can ask for any hook-mode container's secrets. Never mount it into an
+app container, and never put the hook socket in a directory or volume an app
+shares, such as the client socket's.
 
 ## The daemon service
 

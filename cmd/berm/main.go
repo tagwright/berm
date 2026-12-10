@@ -97,7 +97,8 @@ func newDaemonCmd() *cobra.Command {
 		RunE:  runDaemon,
 	}
 	cmd.Flags().String("config", "/etc/berm/berm.yml", "path to berm.yml")
-	cmd.Flags().String("socket", "", "berm listen socket (default /run/berm/berm.sock)")
+	cmd.Flags().String("socket", "", "client socket, shared with app containers, fetch requests only (default /run/berm/berm.sock)")
+	cmd.Flags().String("hook-socket", "", "hook socket for the host-side OCI hook, hook requests only; never share it with an app (default: none, hook requests refused)")
 	return cmd
 }
 
@@ -108,6 +109,7 @@ func newDaemonCmd() *cobra.Command {
 func runDaemon(cmd *cobra.Command, _ []string) error {
 	cfgPath, _ := cmd.Flags().GetString("config")
 	sockFlag, _ := cmd.Flags().GetString("socket")
+	hookSockFlag, _ := cmd.Flags().GetString("hook-socket")
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
@@ -140,12 +142,13 @@ func runDaemon(cmd *cobra.Command, _ []string) error {
 	// entrypoint the wiring tests drive with a fake runtime and injected faults.
 	// Signal handling stays here in the caller; the seam only reacts to ctx.
 	return daemon.Run(ctx, daemon.Config{
-		Runtime:    rt,
-		Berm:       cfg,
-		Opener:     opener,
-		Sink:       sink,
-		SocketPath: sockFlag,
-		Logger:     log,
+		Runtime:        rt,
+		Berm:           cfg,
+		Opener:         opener,
+		Sink:           sink,
+		SocketPath:     sockFlag,
+		HookSocketPath: hookSockFlag,
+		Logger:         log,
 	})
 }
 

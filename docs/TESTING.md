@@ -19,6 +19,8 @@ is unproven, honestly.
 | Every validation failure path (skip-and-alert) | proven live | Docker harness |
 | Rotation staleness (`berm stale` drift) | proven live | Docker harness |
 | Runtime fault surfacing (Watch / List / Inspect) via the run seam | proven (L2, fault injection) | `internal/daemon/runtime_faults_test.go` |
+| Socket trust models stay distinct (hook request refused on the client socket) | proven (L3 guard with negative fixture, and L2 via the run seam) | `internal/daemon/trustmodel_guard_test.go` |
+| Hook delivery over the separate hook socket on Podman | harness updated, not yet re-run live | nested-Podman harness |
 | Rootless Podman, daemon + hook end to end | unproven | needs a real rootless Podman host |
 | cgroup v1 peer-auth | compile-only (unit fixtures) | live proof is cgroup v2 |
 
@@ -75,6 +77,39 @@ in berm's resilient log-and-continue contract for a runtime blip (#604): the
 watch reconnects, the reconcile retries next tick, and a start whose inspect
 fails is skipped, none of them silently. A mutation that makes any of these three
 paths swallow its fault turns the matching test red.
+
+## Level 3 guard: the two socket trust models stay distinct
+
+The client socket is shared with app containers and serves only the fetch
+request, whose identity comes from `SO_PEERCRED`. The hook socket is reached only
+by the host-side hook and serves only the hook request, whose identity is
+presented. A hook request on the client socket would let any app on the shared
+socket name another service and receive its secrets, so the daemon refuses a
+request on the wrong socket from the frame header alone. All in
+`internal/daemon/trustmodel_guard_test.go`:
+
+- `TestGuardSocketTrustModelsStayDistinct` runs the guard on the daemon as built.
+  The guard first proves the fixture can be served (a fetch on the client socket
+  returns the peer's own secret, and the attacker's exact hook frame returns the
+  victim's secret when it arrives on the hook socket), then asserts that the same
+  hook frame on the client socket and a fetch on the hook socket each get the
+  socket-policy refusal and open no source.
+- `TestGuardSocketTrustModelsStayDistinct_NegativeFixture` wires the old
+  single-socket dispatch back in (every socket serves every request type) and
+  asserts the guard reports both breaches, so removing the refusal turns the
+  guard red.
+- `TestRun_HookSocketServesOnlyHookFrames` and
+  `TestRun_NoHookSocketRefusesEveryHookFrame` drive the real `Run` entrypoint with
+  and without `HookSocketPath`, so the production wiring binds each socket with
+  its role.
+- `TestPolicyRefusalDrainsTheRequest` covers a peer that writes its whole frame
+  before reading, as `berm-hook` does: it reads the refusal reason rather than
+  failing on a broken pipe.
+
+Status: **proven** (in `go test ./...`, no sops, age or socket needed). The
+nested-Podman harness starts the daemon with `--hook-socket` and binds
+`/run/berm-hook` for the hook. That change has not been re-run live yet, so the
+live hook proof in the nested-Podman section below predates the socket split.
 
 ## Integration harness (Docker path)
 

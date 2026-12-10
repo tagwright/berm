@@ -22,6 +22,10 @@
 // scoping), and refuses a container that is not berm-enabled or whose resolved
 // mechanism is not hook. The trust boundary is the same as the rest of berm's
 // hook design: a privileged host component presenting a container's own config.
+// It is enforced by the socket, not here: the daemon serves hook requests only on
+// its hook socket, which only the host-side hook can reach, and refuses them on
+// the client socket that app containers share. This handler must never be
+// reachable from that shared socket.
 //
 // Files only. Hook mode cannot control the process environment, so env is
 // refused. The resolver already refuses env on the hook mechanism, and this
