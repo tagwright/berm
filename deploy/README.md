@@ -5,7 +5,7 @@ Runnable, honest compose examples for the three delivery modes. Each stands up
 the berm daemon plus the consumer-side plumbing that mode needs. Adjust the image
 tag, paths, and source names to your fleet.
 
-The daemon image is `ghcr.io/tagwright/berm:00.01.00b1`. The tag matches the
+The daemon image is `ghcr.io/tagwright/berm:00.01.00b3`. The tag matches the
 binary's `berm version`.
 
 ## What every mode has in common

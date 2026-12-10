@@ -13,7 +13,7 @@ it from a release asset) and place it on the host:
 
 ```sh
 # From the image:
-id=$(sudo podman create ghcr.io/tagwright/berm:00.01.00b1)
+id=$(sudo podman create ghcr.io/tagwright/berm:00.01.00b3)
 sudo podman cp "$id":/usr/local/bin/berm-hook /usr/local/bin/berm-hook
 sudo podman rm "$id"
 sudo chmod 0755 /usr/local/bin/berm-hook

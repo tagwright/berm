@@ -12,7 +12,7 @@
 
 services:
   berm:
-    image: ghcr.io/tagwright/berm:00.01.00b1
+    image: ghcr.io/tagwright/berm:00.01.00b3
     command: ["daemon", "--config", "/etc/berm/berm.yml", "--socket", "/run/berm-sock/berm.sock"]
     pid: host
     network_mode: none

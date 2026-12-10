@@ -5,7 +5,7 @@ Deploying and running berm: the three delivery modes, rotating a secret, the CLI
 workflows, and the environment globals. The runnable compose files this document
 describes are in [../deploy](../deploy).
 
-The daemon image is `ghcr.io/tagwright/berm:00.01.00b1`. The tag matches the
+The daemon image is `ghcr.io/tagwright/berm:00.01.00b3`. The tag matches the
 binary's `berm version`.
 
 ## What every deployment has in common
@@ -85,7 +85,7 @@ shared volume cannot present another container's config:
 
 ```yaml
   berm:
-    image: ghcr.io/tagwright/berm:00.01.00b1
+    image: ghcr.io/tagwright/berm:00.01.00b3
     command: ["daemon", "--config", "/etc/berm/berm.yml", "--socket", "/run/berm-sock/berm.sock"]
     pid: host
     network_mode: none
@@ -127,7 +127,7 @@ Install `berm-hook` on the host (lift it out of the published image), install th
 hook definition, and make sure Podman scans the hooks directory:
 
 ```sh
-id=$(sudo podman create ghcr.io/tagwright/berm:00.01.00b1)
+id=$(sudo podman create ghcr.io/tagwright/berm:00.01.00b3)
 sudo podman cp "$id":/usr/local/bin/berm-hook /usr/local/bin/berm-hook
 sudo podman rm "$id"
 sudo chmod 0755 /usr/local/bin/berm-hook
@@ -331,7 +331,7 @@ topologies:
 
 ```yaml
   berm:
-    image: ghcr.io/tagwright/berm:00.01.00b1
+    image: ghcr.io/tagwright/berm:00.01.00b3
     # ...existing daemon config (pid, network_mode, read_only, volumes)...
     tmpfs:
       - /tmp

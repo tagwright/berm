@@ -7,7 +7,7 @@
 
 FROM alpine:3.20
 
-COPY --from=ghcr.io/tagwright/berm:00.01.00b1 /usr/local/bin/berm-client /usr/local/bin/berm-client
+COPY --from=ghcr.io/tagwright/berm:00.01.00b3 /usr/local/bin/berm-client /usr/local/bin/berm-client
 
 # Everything after the -- is the real application. Replace the CMD with your own
 # process. berm-client execs it with the fetched secrets in place: files written
