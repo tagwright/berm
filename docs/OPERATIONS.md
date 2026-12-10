@@ -278,8 +278,9 @@ only. None decrypts a secret or prints a value. Each takes `--config`
   read-only reporting. It reads the daemon's reconcile heartbeat and exits 0 when
   it is fresh, nonzero when it is stale or missing. It takes `--heartbeat`
   (default `/run/berm-health/heartbeat`) and `--stale-after` (default `6s`, three
-  reconcile intervals). It opens no socket, loads no config, and decrypts
-  nothing, so like the rest it can never surface a value. See the next section.
+  reconcile intervals). It also exits nonzero while any volume delivery error
+  stands. It opens no socket, loads no config, and decrypts nothing, so like the
+  rest it can never surface a value. See the next section.
 - **`berm version`** prints the build version.
 
 ## Liveness and health checks
@@ -305,6 +306,21 @@ stale beat means the reconcile loop is not progressing, and a missing beat means
 the daemon is down or never started reconciling. Both exit nonzero. Because the
 daemon image is distroless and carries no shell, the healthcheck command must be
 the berm binary itself, which is exactly what `healthz` is for.
+
+**Failed deliveries and where they alert.** A volume delivery that fails (a
+decrypt error, a missing key or source, a refused target) is alerted and logged
+once, then left alone until its source changes, the container restarts, or five
+minutes pass, so a standing failure does not repeat every reconcile tick. The
+daemon's alerts go to its own log, not to a paging channel, so on its own a
+failed delivery would leave the daemon looking healthy. To make it visible, the
+daemon publishes each standing failure (container, service and failure class,
+never a value) beside the heartbeat, and `berm healthz` exits nonzero and lists
+them while any stand. A container healthcheck on the daemon, and beacon's
+`health_status` watch on it, then fires, and `healthz` is healthy again once the
+delivery succeeds or the container is destroyed. No deploy file here gates an
+app on the daemon being healthy, so an unhealthy report never blocks another
+app's start. If you add such a `depends_on` condition, one container's bad
+secret would hold that app back too.
 
 **Wiring it into a deployment (the gated deploy step).** Add a writable tmpfs
 mount for the heartbeat and a healthcheck that runs `berm healthz` to the daemon

@@ -16,7 +16,7 @@ is unproven, honestly.
 | Client and volume modes on Podman | proven live | nested-Podman harness |
 | Peer-auth isolation, adversarial, both runtimes | proven live | both harnesses |
 | No-store / no-log / no-plaintext-on-disk, age key never in an app | proven live | both harnesses |
-| Every validation failure path (skip-and-alert) | proven live | Docker harness |
+| Every validation failure path (skip and alert to the daemon log) | proven live | Docker harness |
 | Rotation staleness (`berm stale` drift) | proven live | Docker harness |
 | Runtime fault surfacing (Watch / List / Inspect) via the run seam | proven (L2, fault injection) | `internal/daemon/runtime_faults_test.go` |
 | Socket trust models stay distinct (hook request refused on the client socket) | proven (L3 guard with negative fixture, and L2 via the run seam) | `internal/daemon/trustmodel_guard_test.go` |
@@ -54,7 +54,7 @@ a live socket. berm's `daemon.Config` is that seam's injected dependency set: it
 carries the runtime, the delivery opener (the backend-exec), the beacon sink (the
 notifier), and the clock, so main and the tests exercise the same wired path
 rather than a hand-rolled double. This replaced berm's former per-package
-`fakeRuntime` copy with the one canonical suite fake (task #549).
+`fakeRuntime` copy with the one canonical suite fake.
 
 The fake's value over a happy-path double is its per-operation fault knob, and
 the wiring tests use it to prove every runtime touch point the daemon relies on
@@ -75,7 +75,7 @@ SURFACES a fault rather than swallowing it. All are in
   delivery guarantee.
 
 Status: **proven** (Level 2, in `go test ./...`, no external tools). These lock
-in berm's resilient log-and-continue contract for a runtime blip (#604): the
+in berm's resilient log-and-continue contract for a runtime blip: the
 watch reconnects, the reconcile retries next tick, and a start whose inspect
 fails is skipped, none of them silently. A mutation that makes any of these three
 paths swallow its fault turns the matching test red.
@@ -168,8 +168,9 @@ Security spine:
   and the daemon's writable layer; the age key is absent from every app
   container; and the delivered secret sits on tmpfs (statfs). Evidence below.
 
-Failure paths (each a validation error, skip-and-alert, never a silent empty
-delivery, never a fleet-wide break):
+Failure paths (each a validation error that skips the one container and alerts
+to the daemon's log, never a silent empty delivery, never a fleet-wide break. A
+failed volume delivery also turns `berm healthz` unhealthy while it stands):
 
 - env without `berm.env.acknowledge` -> `env_no_acknowledge` (sticky).
 - env under the volume mechanism -> `env_wrong_mechanism`.

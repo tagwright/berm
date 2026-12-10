@@ -89,3 +89,37 @@ func TestHealthzCorruptIsUnhealthy(t *testing.T) {
 		t.Errorf("output = %q, want an unhealthy line", buf.String())
 	}
 }
+
+// TestHealthzStandingDeliveryErrorIsUnhealthy pins that a fresh heartbeat with a
+// standing delivery error reports unhealthy (so a container healthcheck, and
+// beacon watching it, pages), names the error, and is healthy again once the
+// daemon clears the error file.
+func TestHealthzStandingDeliveryErrorIsUnhealthy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "heartbeat")
+	base := time.Unix(1735689600, 0).UTC()
+	if err := daemon.WriteHeartbeat(path, base); err != nil {
+		t.Fatalf("WriteHeartbeat: %v", err)
+	}
+	errFile := filepath.Join(dir, "delivery-errors")
+	if err := os.WriteFile(errFile, []byte("container=c1 service=webapp class=decrypt_failed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	err := Healthz(&buf, path, healthzStaleAfter, base.Add(2*time.Second))
+	if err == nil {
+		t.Fatalf("a standing delivery error must be unhealthy, output %q", buf.String())
+	}
+	if out := buf.String(); !strings.HasPrefix(out, "berm: unhealthy") || !strings.Contains(out, "webapp") || !strings.Contains(out, "decrypt_failed") {
+		t.Errorf("output = %q, want an unhealthy line naming the service and class", out)
+	}
+
+	if err := os.WriteFile(errFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	buf.Reset()
+	if err := Healthz(&buf, path, healthzStaleAfter, base.Add(2*time.Second)); err != nil {
+		t.Fatalf("cleared delivery errors should be healthy, got %v: %s", err, buf.String())
+	}
+}
