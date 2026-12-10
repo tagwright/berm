@@ -195,8 +195,11 @@ reads only the cleartext key names from its existing sops file (it never runs
 
 Berm is built and running. The three delivery modes (client, hook, volume), the
 full label grammar, the SOPS/age backend, the peer authenticator, the CLI
-(`daemon`, `status`, `stale`, `validate`, `suggest`, `version`), and the security
-contract all work end to end. What is honestly not proven yet:
+(`daemon`, `healthz`, `status`, `stale`, `validate`, `suggest`, `version`), and
+the security contract all work end to end. `berm healthz` is the daemon's
+container healthcheck: it exits nonzero when the reconcile loop has stalled and
+while any volume delivery error stands, so a failed delivery shows in the health
+signal and not only in the daemon log. What is honestly not proven yet:
 
 - Rootless Podman end to end. The rootful hook path is fully proven live. The
   fully-rootless daemon-plus-hook chain is not yet stood up. See
