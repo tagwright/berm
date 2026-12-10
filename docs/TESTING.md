@@ -33,7 +33,7 @@ sections below.
 
 ## Unit and library tests
 
-`go test ./...` (in `golang:1.25`, with `GOPRIVATE=github.com/tagwright/*`) runs
+`go test ./...` (in `golang:1.26`, with `GOPRIVATE=github.com/tagwright/*`) runs
 the per-package tests. The backend, delivery, wire, label, resolve, peerauth,
 hookd, client, cli, and daemon packages carry table and round-trip tests. The
 daemon dispatch tests that need real crypto (`internal/daemon`, via
@@ -123,7 +123,7 @@ daemon as a `berm-itest-*` container (`pid: host`, docker socket read-only,
 and drives live app containers against it. Every object it creates is prefixed
 `berm-itest-` and torn down in a trap that runs even on failure; the run ends
 with a leak check over containers, volumes, and networks. There is no host Go
-toolchain requirement: all Go builds run in `golang:1.25`.
+toolchain requirement: all Go builds run in `golang:1.26`.
 
 Run it (needs a live Docker socket, host `sops`, and one-time network egress to
 pull base images and build a static `age-keygen`):
