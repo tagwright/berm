@@ -24,13 +24,13 @@ import (
 // runtime fault by logging it and taking the safe path (the watch reconnects,
 // the reconcile retries next tick, a start is skipped), never by silently
 // swallowing it or pushing a secret to a container it could not identify. That
-// log-and-continue is the intended, resilient behavior (#604), so these tests
+// log-and-continue is the intended, resilient behavior, so these tests
 // lock it in: each injects a fault on one runtime call and asserts the daemon
 // surfaces it rather than dropping it on the floor.
 //
 // The faults are injected through the SHARED fake's per-operation knobs
 // (rt.Faults.List / .Inspect and rt.Fail for the watch stream), which is the
-// Level 2 fault-injection the Testing Standard requires (task #549/#550): a
+// Level 2 fault-injection the Testing Standard requires: a
 // happy-path fake does not count, so every runtime fault the daemon's code path
 // relies on gets a surfacing test.
 //

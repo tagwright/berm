@@ -1,4 +1,4 @@
-# Self-hosted-runner smoke-proof (tagwright CI runner rollout, task #554 / #571).
+# Self-hosted-runner smoke-proof (tagwright CI runner rollout).
 #
 # This runs IN PARALLEL with ci.yml's ubuntu-latest jobs; it does not replace or
 # touch them. It targets the self-hosted tagwright runner whose labels are

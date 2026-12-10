@@ -30,11 +30,11 @@ func (f *fakeRuntime) Watch(context.Context) (<-chan runtime.Event, <-chan error
 func (f *fakeRuntime) Exec(context.Context, string, runtime.ExecSpec) (*runtime.ExecHandle, error) {
 	return nil, runtime.ErrNotImplemented
 }
-func (f *fakeRuntime) Stop(context.Context, string, int) error   { return runtime.ErrNotImplemented }
-func (f *fakeRuntime) Start(context.Context, string) error       { return runtime.ErrNotImplemented }
+func (f *fakeRuntime) Stop(context.Context, string, int) error    { return runtime.ErrNotImplemented }
+func (f *fakeRuntime) Start(context.Context, string) error        { return runtime.ErrNotImplemented }
 func (f *fakeRuntime) Kill(context.Context, string, string) error { return runtime.ErrNotImplemented }
-func (f *fakeRuntime) Restart(context.Context, string) error     { return runtime.ErrNotImplemented }
-func (f *fakeRuntime) Close() error                              { return nil }
+func (f *fakeRuntime) Restart(context.Context, string) error      { return runtime.ErrNotImplemented }
+func (f *fakeRuntime) Close() error                               { return nil }
 
 var _ runtime.Runtime = (*fakeRuntime)(nil)
 
@@ -213,7 +213,7 @@ func TestResolveFailClosed(t *testing.T) {
 				ID:   idA,
 				Name: "c",
 				Labels: map[string]string{
-					"berm.name":            "one",
+					"berm.name":             "one",
 					"tagwright.secret.name": "two",
 				},
 			}, nil

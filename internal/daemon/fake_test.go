@@ -29,7 +29,7 @@ import (
 
 // newFakeRuntime returns the suite's canonical fake runtime,
 // core/runtime/runtimetest.Runtime. It replaces berm's former hand-rolled
-// fakeRuntime (task #549): the shared fake carries a per-operation fault knob
+// fakeRuntime: the shared fake carries a per-operation fault knob
 // (rt.Faults.List / .Inspect / .Watch and the rest) and a scripted event stream
 // (rt.Emit / rt.Fail / rt.CloseWatch), which is what the Level 2 wiring tests use
 // to prove a runtime fault SURFACES rather than being silently swallowed. Seed a
