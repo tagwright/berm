@@ -21,10 +21,12 @@
 
 name: CI (self-hosted)
 
+# No pull_request trigger. This repository is public and the runner is
+# privileged, so a pull request from a fork must never reach it. Only a push to
+# main and a manual dispatch, both limited to people with write access, start
+# this job. Pull requests are covered by ci.yml on GitHub-hosted runners.
 on:
   push:
-    branches: [main]
-  pull_request:
     branches: [main]
   # Manual trigger, so the self-hosted smoke leg can be re-run from the
   # Actions UI without a code push (there is no other way to re-run a
