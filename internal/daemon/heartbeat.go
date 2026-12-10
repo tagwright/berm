@@ -88,6 +88,7 @@ func (d *Daemon) beat() {
 	if d.heartbeatPath == "" {
 		return
 	}
+	d.writeDeliveryErrors()
 	if err := WriteHeartbeat(d.heartbeatPath, d.now()); err != nil {
 		d.log.Warn("heartbeat write failed", "path", d.heartbeatPath, "err", err.Error())
 	}

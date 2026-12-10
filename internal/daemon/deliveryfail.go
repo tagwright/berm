@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 techgaud
+
+package daemon
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tagwright/berm/internal/delivery"
+	"github.com/tagwright/berm/internal/wire"
+)
+
+// DefaultDeliveryRetryBackoff is how long a failed volume delivery is left alone
+// before the reconcile retries it with the source unchanged. The existing
+// intervals in the daemon (the 2s reconcile tick, the 30s client timeout) are
+// retry cadences or deadlines, not a standing-failure backoff, and retrying a
+// bad key every few seconds is the storm this exists to stop. Five minutes keeps
+// a transient failure (a key mount that arrives late) from waiting long, while a
+// permanent one costs a decrypt every five minutes instead of every two seconds.
+// A changed source, or a fresh start event, retries at once regardless.
+const DefaultDeliveryRetryBackoff = 5 * time.Minute
+
+// deliveryErrorsFile is the name of the standing delivery errors file, written
+// beside the heartbeat so `berm healthz` can read it from the same tmpfs.
+const deliveryErrorsFile = "delivery-errors"
+
+// deliveryFailure is one container's standing delivery failure.
+type deliveryFailure struct {
+	service string
+	class   string
+	sig     string // the source ciphertext signature the failure was seen with
+	at      time.Time
+}
+
+// failureStore remembers each container's last failed volume delivery, so a
+// failure that stands is alerted and logged once, retried only when its source
+// changes or the backoff passes, and published for healthz while it stands. It
+// holds names, class tokens and ciphertext hashes only, never a value. It is
+// safe for concurrent use.
+type failureStore struct {
+	mu     sync.Mutex
+	byCont map[string]deliveryFailure
+}
+
+func newFailureStore() *failureStore {
+	return &failureStore{byCont: map[string]deliveryFailure{}}
+}
+
+// hold reports whether a delivery for the container should be skipped: it failed
+// before with this same source signature and the backoff has not elapsed.
+func (s *failureStore) hold(id, sig string, now time.Time, backoff time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.byCont[id]
+	return ok && f.sig == sig && now.Sub(f.at) < backoff
+}
+
+// record stores a failure and reports whether it is new news: a first failure,
+// a changed source, or a changed class. A retry that fails the same way is not,
+// so the caller stays quiet.
+func (s *failureStore) record(id, service, class, sig string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, ok := s.byCont[id]
+	s.byCont[id] = deliveryFailure{service: service, class: class, sig: sig, at: now}
+	return !ok || prev.sig != sig || prev.class != class
+}
+
+func (s *failureStore) clear(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.byCont, id)
+}
+
+// lines renders the standing failures, one sorted line each.
+func (s *failureStore) lines() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.byCont))
+	for id, f := range s.byCont {
+		out = append(out, fmt.Sprintf("container=%s service=%s class=%s", id, f.service, f.class))
+	}
+	sort.Strings(out)
+	return out
+}
+
+// sourceSignature names the current state of a plan's sources: the ciphertext
+// hash of each, read without decrypting. A source that cannot be hashed (missing
+// file) signs as "unreadable", so it changes the moment the file appears.
+func (d *Daemon) sourceSignature(plan delivery.Plan) string {
+	m, err := delivery.BuildManifest(plan, d.opener, d.now())
+	if err != nil {
+		return "unreadable"
+	}
+	var parts []string
+	for _, f := range m.Files {
+		parts = append(parts, f.Source+"="+f.CipherHash)
+	}
+	for _, r := range m.Renders {
+		parts = append(parts, r.Source+"="+r.CipherHash)
+	}
+	for _, e := range m.Env {
+		parts = append(parts, e.Source+"="+e.CipherHash)
+	}
+	return strings.Join(parts, ",")
+}
+
+// writeDeliveryErrors publishes the standing delivery errors beside the
+// heartbeat. An empty set writes an empty file, which healthz reads as healthy.
+func (d *Daemon) writeDeliveryErrors() {
+	if d.heartbeatPath == "" {
+		return
+	}
+	path := filepath.Join(filepath.Dir(d.heartbeatPath), deliveryErrorsFile)
+	body := strings.Join(d.fails.lines(), "\n")
+	if body != "" {
+		body += "\n"
+	}
+	owner := fmt.Sprintf("%d", os.Getuid())
+	if err := wire.WriteBytesFile(path, owner, "0644", false, []byte(body)); err != nil {
+		d.log.Warn("delivery errors write failed", "path", path, "err", err.Error())
+	}
+}
+
+// ReadDeliveryErrors returns the standing delivery error lines published beside
+// the heartbeat at heartbeatPath. A missing file is none, since an older daemon
+// or one that has not yet beaten publishes nothing.
+func ReadDeliveryErrors(heartbeatPath string) ([]string, error) {
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(heartbeatPath), deliveryErrorsFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}

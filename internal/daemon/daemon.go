@@ -146,6 +146,10 @@ type Config struct {
 	// observe the beat.
 	HeartbeatPath string
 
+	// DeliveryRetryBackoff is how long a failed volume delivery waits before a
+	// retry with an unchanged source. Zero uses DefaultDeliveryRetryBackoff.
+	DeliveryRetryBackoff time.Duration
+
 	// DigestEnabled turns the scheduled stale digest on. When false no digest is
 	// scheduled. Defaults from Berm.Globals.StaleDigest when Berm is set.
 	DigestEnabled bool
@@ -183,8 +187,10 @@ type Daemon struct {
 	log            *slog.Logger
 	now            func() time.Time
 
-	sticky *stickyStore
-	locks  *keyedMutex
+	sticky       *stickyStore
+	fails        *failureStore
+	retryBackoff time.Duration
+	locks        *keyedMutex
 
 	server *server
 }
@@ -247,6 +253,11 @@ func New(cfg Config) (*Daemon, error) {
 		heartbeatPath = DefaultHeartbeatPath
 	}
 
+	retryBackoff := cfg.DeliveryRetryBackoff
+	if retryBackoff == 0 {
+		retryBackoff = DefaultDeliveryRetryBackoff
+	}
+
 	ledger, err := LoadLedger(ledgerPath)
 	if err != nil {
 		return nil, err
@@ -270,6 +281,8 @@ func New(cfg Config) (*Daemon, error) {
 		log:            log,
 		now:            now,
 		sticky:         newStickyStore(),
+		fails:          newFailureStore(),
+		retryBackoff:   retryBackoff,
 		locks:          newKeyedMutex(),
 	}
 	d.tracker = newClientTracker(context.Background(), timeout, cfg.Sink)
@@ -282,8 +295,8 @@ func New(cfg Config) (*Daemon, error) {
 // keeps, and so a standalone process can load it from disk with LoadLedger.
 func (d *Daemon) Ledger() *Ledger { return d.ledger }
 
-// Run is berm's daemon production entrypoint and the Level 2 wiring-test seam
-// (task #549). It builds the Daemon from the injected Config and drives it until
+// Run is berm's daemon production entrypoint and the Level 2 wiring-test seam.
+// It builds the Daemon from the injected Config and drives it until
 // ctx is cancelled. cmd/berm wraps it in a few lines (load config, select the
 // runtime, build the opener and sink, then call Run); a wiring test drives this
 // same Run against the shared core/runtime/runtimetest fake with a fault
@@ -408,6 +421,7 @@ func (d *Daemon) recordInjection(m *delivery.Manifest) {
 		d.log.Error("record injection in ledger failed", "container", m.Container, "err", err.Error())
 	}
 	d.sticky.clear(m.Container)
+	d.fails.clear(m.Container)
 	d.log.Info("injected", "container", m.Container, "service", m.Service, "mechanism", m.Mechanism)
 }
 

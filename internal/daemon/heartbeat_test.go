@@ -129,8 +129,11 @@ func TestReconcileLoopWritesAndAdvancesHeartbeat(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go d.runReconcile(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); d.runReconcile(ctx) }()
+	// Stop the loop and wait for it before the temp dir is removed, so a beat in
+	// flight cannot write into a directory being cleaned up.
+	defer func() { cancel(); <-done }()
 
 	waitFor(t, 2*time.Second, func() bool {
 		_, statErr := os.Stat(hbPath)

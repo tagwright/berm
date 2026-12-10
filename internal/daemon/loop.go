@@ -158,6 +158,9 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) {
 func (d *Daemon) handleEvent(ctx context.Context, ev runtime.Event) {
 	switch ev.Type {
 	case runtime.EventStart:
+		// A start is a fresh chance (the operator may have fixed the key and
+		// restarted), so it drops any standing failure and retries at once.
+		d.fails.clear(ev.ID)
 		d.handleStart(ctx, ev.ID)
 	case runtime.EventStop, runtime.EventDie, runtime.EventDestroy:
 		d.tracker.cancel(ev.ID)
@@ -166,6 +169,7 @@ func (d *Daemon) handleEvent(ctx context.Context, ev runtime.Event) {
 				d.log.Error("forget destroyed container in ledger failed", "container", ev.ID, "err", err.Error())
 			}
 			d.sticky.clear(ev.ID)
+			d.fails.clear(ev.ID)
 		}
 	}
 }
@@ -235,8 +239,18 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 	dplan := plan.ToDelivery()
 
 	now := d.now()
+	// A delivery that already failed for this exact source state is left alone
+	// until the source changes or the backoff passes, so a standing failure is
+	// not decrypted, alerted and logged on every reconcile tick.
+	sig := d.sourceSignature(dplan)
+	if d.fails.hold(c.ID, sig, now, d.retryBackoff) {
+		return
+	}
 	if err := delivery.ApplyVolume(ctx, dplan, d.opener, mountPath, now); err != nil {
-		d.alertValidation(ctx, c.ID, plan.Service, err)
+		if d.fails.record(c.ID, plan.Service, failureClass(err), sig, now) {
+			d.alertValidation(ctx, c.ID, plan.Service, err)
+		}
+		d.writeDeliveryErrors()
 		return
 	}
 
@@ -248,6 +262,7 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 		return
 	}
 	d.recordInjection(m)
+	d.writeDeliveryErrors()
 }
 
 // volumeName resolves the tmpfs mount name for volume mode: the berm.volume
