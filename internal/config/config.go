@@ -13,9 +13,14 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -128,13 +133,58 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
 
+	// KnownFields makes a mistyped key an error instead of a silently ignored
+	// one: a typo such as `fromat:` would otherwise leave the default in force
+	// and the operator none the wiser. An empty file decodes as io.EOF and is an
+	// empty config.
 	var cfg Config
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
 
 	cfg.Globals = loadGlobals()
+	if err := cfg.validate(path); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
+}
+
+// validate checks the enum-valued settings, so a bad value fails at Load with a
+// message naming the key. Semantic checks across sources and keys stay with the
+// resolver.
+func (c *Config) validate(path string) error {
+	mechs := []string{"client", "hook", "volume"}
+	if d := c.Defaults.Delivery; d != "" && !contains(mechs, d) {
+		return fmt.Errorf("config: %s: defaults.delivery %q is not one of %s", path, d, strings.Join(mechs, ", "))
+	}
+	names := make([]string, 0, len(c.Sources))
+	for n := range c.Sources {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if f := c.Sources[n].Format; f != "" && f != "dotenv" && f != "binary" {
+			return fmt.Errorf("config: %s: sources.%s.format %q is not one of dotenv, binary", path, n, f)
+		}
+	}
+	if d := c.Globals.DefaultDelivery; d != "" && !contains(mechs, d) {
+		return fmt.Errorf("config: BERM_DEFAULT_DELIVERY %q is not one of %s", d, strings.Join(mechs, ", "))
+	}
+	if r := c.Globals.Runtime; r != "" && r != "docker" && r != "podman" {
+		return fmt.Errorf("config: BERM_RUNTIME %q is not one of docker, podman", r)
+	}
+	return nil
+}
+
+func contains(set []string, v string) bool {
+	for _, s := range set {
+		if s == v {
+			return true
+		}
+	}
+	return false
 }
 
 // loadGlobals reads the BERM_* environment globals, applying defaults for the
