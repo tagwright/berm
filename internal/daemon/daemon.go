@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"path/filepath"
@@ -37,11 +38,13 @@ import (
 	"github.com/tagwright/courier"
 
 	"github.com/tagwright/berm/internal/alert"
+	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
 	"github.com/tagwright/berm/internal/delivery"
 	"github.com/tagwright/berm/internal/hookd"
 	"github.com/tagwright/berm/internal/label"
 	"github.com/tagwright/berm/internal/peerauth"
+	"github.com/tagwright/berm/internal/wire"
 )
 
 // Sink is the beacon-backed diagnostics seam (alert.Sink). It reports names,
@@ -411,12 +414,13 @@ func (d *Daemon) recordInjection(m *delivery.Manifest) {
 // alertValidation routes a classified validation failure to the sink and, when
 // it is sticky, records it so the scheduled digest keeps it visible until fixed.
 // A classified label.Error is value-free by construction, so its message and
-// fields are safe to alert. An unclassified error (a backend or runtime failure)
-// is alerted with a generic body and no raw error text, since a wrapped error
-// chain is not guaranteed value-free the way a label.Error is; the raw error is
-// logged to the operator-facing logger only (which the security tests still
-// grep for no value). It returns a short, scrubbed reason safe to send back to
-// the client over the wire.
+// fields are safe to alert. An unclassified error (a backend, runtime, or
+// delivery failure) is not value-free by construction, since a wrapped error
+// chain carries whatever each layer appended, so its text goes nowhere: not on
+// the wire, not in the alert, not in the log. The log and the alert name the
+// container, the service, and a failure class from failureClass instead. It
+// returns a short, scrubbed reason safe to send back to the client over the
+// wire.
 func (d *Daemon) alertValidation(ctx context.Context, containerID, service string, err error) string {
 	le, ok := label.AsError(err)
 	if ok {
@@ -438,15 +442,49 @@ func (d *Daemon) alertValidation(ctx context.Context, containerID, service strin
 		return le.Message
 	}
 
-	// Unclassified: a backend, runtime, or delivery failure. Do not put the raw
-	// error chain on the wire or in the sink body; log it for the operator only.
-	d.log.Error("injection failed", "container", containerID, "err", err.Error())
+	// Unclassified: a backend, runtime, or delivery failure. Log and alert its
+	// class, never its error text.
+	class := failureClass(err)
+	d.log.Error("injection failed", "container", containerID, "service", service, "class", class)
 	if d.sink != nil {
 		_ = d.sink.Alert(ctx, courier.LevelError, "berm injection failed",
-			"a berm injection failed for a container: see the daemon log",
-			map[string]string{"container": containerID, "service": service})
+			"a berm injection failed for a container: see the class field and the daemon log",
+			map[string]string{"container": containerID, "service": service, "class": class})
 	}
 	return "internal error"
+}
+
+// failureClasses maps the sentinel errors an injection can fail on to stable
+// class tokens for the log and the alert. The first match in order wins. The
+// sentinels name a kind of failure, never a value.
+var failureClasses = []struct {
+	err   error
+	class string
+}{
+	{backend.ErrDecrypt, "decrypt_failed"},
+	{backend.ErrSourceMissing, "source_missing"},
+	{backend.ErrUnknownAgeKey, "unknown_age_key"},
+	{backend.ErrMalformed, "malformed_plaintext"},
+	{backend.ErrNoSuchKey, "no_such_key"},
+	{backend.ErrWrongFormat, "wrong_format"},
+	{delivery.ErrEnvUnsupported, "env_unsupported"},
+	{wire.ErrNotTmpfs, "not_tmpfs"},
+	{context.DeadlineExceeded, "timeout"},
+	{context.Canceled, "canceled"},
+	{fs.ErrPermission, "permission_denied"},
+	{fs.ErrNotExist, "not_found"},
+}
+
+// failureClass names an unclassified injection failure by the first sentinel
+// its chain wraps, else "internal". It reads only the chain's identity, never
+// its text.
+func failureClass(err error) string {
+	for _, fc := range failureClasses {
+		if errors.Is(err, fc.err) {
+			return fc.class
+		}
+	}
+	return "internal"
 }
 
 // validationLevel maps a validation class to an alert severity: the sticky

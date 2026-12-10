@@ -335,6 +335,21 @@ mount is the only new surface, and `network_mode: none`, `read_only: true`,
 and recreating the running daemon with this stanza is a separately gated deploy
 step.
 
+## Injection failure classes
+
+A label or `berm.yml` mistake is a validation error with its own class (see
+[LABELS.md](LABELS.md)). Any other failure while injecting a container, in the
+backend, the runtime, or the write, is logged as `injection failed` with the
+container, the service, and a `class`, and alerted with the same fields. The
+error text itself is never logged or alerted, because a wrapped error chain is
+not value-free by construction, and sops's stderr is not kept at all. The class
+is one of `decrypt_failed` (sops exited nonzero: a wrong age key or recipient, a
+corrupt file), `source_missing`, `unknown_age_key`, `malformed_plaintext`,
+`no_such_key`, `wrong_format`, `env_unsupported`, `not_tmpfs` (the destination is
+not tmpfs or ramfs), `timeout`, `canceled`, `permission_denied`, `not_found`, or
+`internal` for anything else. To see why sops refused a source, decrypt it by
+hand with the same key, outside the daemon.
+
 ## Environment globals
 
 The small surviving set of `BERM_*` env on the daemon container. They are env, not

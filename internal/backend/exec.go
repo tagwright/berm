@@ -4,7 +4,6 @@
 package backend
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -34,21 +33,14 @@ var (
 	ErrUnknownAgeKey = errors.New("backend: age key is not known")
 
 	// ErrDecrypt is sops exited nonzero: a wrong recipient or age key, a
-	// corrupt or non-sops file. It carries the exit code and a short scrubbed
-	// stderr head, never a secret. sops does not print secret values on a
-	// decrypt error.
+	// corrupt or non-sops file. It carries the exit code only. sops's stderr is
+	// never captured, so no part of it can reach an error string or a log.
 	ErrDecrypt = errors.New("backend: sops failed to decrypt the source")
 
 	// ErrMalformed is the decrypted dotenv plaintext did not parse. It names the
 	// source, never the offending value.
 	ErrMalformed = errors.New("backend: source plaintext is malformed")
 )
-
-// stderrHead bounds how much of sops's stderr is retained for an error message.
-// sops does not print secret values on a decrypt failure, but a short head is
-// kept regardless so a future sops change cannot turn an error string into a
-// leak channel.
-const stderrHead = 512
 
 // minimalEnv is the subprocess environment for sops: PATH so the binary and its
 // helpers resolve, and SOPS_AGE_KEY_FILE pointing at the named key's host path.
@@ -78,7 +70,8 @@ func decryptArgs(format SourceFormat, cipherPath string) []string {
 // newSopsCmd builds the sops decrypt command with the minimal environment set.
 // Stdout is left for the caller to wire, either straight to a destination
 // (streaming, off-heap) or captured into locked memory (the parse and env
-// paths).
+// paths). Stderr is left nil, so it goes to the null device: berm has no debug
+// log level to keep it at, and an error string or a log must not carry it.
 func newSopsCmd(ctx context.Context, format SourceFormat, cipherPath, ageKeyPath string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, sopsBinary, decryptArgs(format, cipherPath)...)
 	cmd.Env = minimalEnv(ageKeyPath)
@@ -104,18 +97,16 @@ func (c *countWriter) Write(p []byte) (int, error) {
 // Go's managed heap. This is the off-heap path used for a binary source's whole
 // payload. It returns the number of plaintext bytes written.
 //
-// On a sops failure the returned error is scrubbed to the exit code plus a
-// short stderr head. Because bytes are streamed as they arrive, a failure that
+// On a sops failure the returned error carries the exit code only. Because
+// bytes are streamed as they arrive, a failure that
 // occurs partway may have already written a prefix to dst. The delivery layer
 // treats a returned error as a failed delivery and discards its destination
 // (an atomic tmpfs temp-then-rename), so a partial prefix is never published.
 func streamDecrypt(cmd *exec.Cmd, dst io.Writer) (int64, error) {
 	cw := &countWriter{w: dst}
 	cmd.Stdout = cw
-	var stderr bytes.Buffer
-	cmd.Stderr = &boundedWriter{max: stderrHead, buf: &stderr}
 	if err := cmd.Run(); err != nil {
-		return cw.n, classifyExec(err, stderr.Bytes())
+		return cw.n, classifyExec(err)
 	}
 	return cw.n, nil
 }
@@ -142,18 +133,15 @@ type onlyReader struct{ io.Reader }
 // seals each chunk into an encrypted, non-swappable enclave as it arrives. The
 // stream is then flushed into one LockedBuffer, grown page by page in locked
 // memory. No cmd.Output, no bytes.Buffer, and the only unlocked allocations on
-// this path are non-secret (the bounded stderr head and error strings). A nil
-// buffer with a nil error means the source decrypted to empty.
+// this path are non-secret error strings. A nil buffer with a nil error means
+// the source decrypted to empty.
 func captureDecrypt(cmd *exec.Cmd) (*memguard.LockedBuffer, error) {
-	var stderr bytes.Buffer
-	cmd.Stderr = &boundedWriter{max: stderrHead, buf: &stderr}
-
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrDecrypt, err)
 	}
 	if err := cmd.Start(); err != nil {
-		return nil, classifyExec(err, stderr.Bytes())
+		return nil, classifyExec(err)
 	}
 
 	stream := memguard.NewStream()
@@ -165,7 +153,7 @@ func captureDecrypt(cmd *exec.Cmd) (*memguard.LockedBuffer, error) {
 	waitErr := cmd.Wait()
 	if waitErr != nil {
 		drainStream(stream)
-		return nil, classifyExec(waitErr, stderr.Bytes())
+		return nil, classifyExec(waitErr)
 	}
 	if copyErr != nil {
 		drainStream(stream)
@@ -195,42 +183,14 @@ func drainStream(s *memguard.Stream) {
 	}
 }
 
-// classifyExec turns a sops exec error into a typed, scrubbed backend error. A
-// missing binary is a decrypt-path failure. A nonzero exit is ErrDecrypt with
-// the exit code and the bounded stderr head appended, which sops guarantees not
-// to fill with a secret value on a decrypt error and which is bounded here
-// regardless.
-func classifyExec(err error, stderr []byte) error {
+// classifyExec turns a sops exec error into a typed backend error. A nonzero
+// exit is ErrDecrypt with the exit code. Any other exec failure (a missing
+// binary, say) is ErrDecrypt with the exec error, which names the binary and
+// never a value.
+func classifyExec(err error) error {
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		head := bytes.TrimSpace(stderr)
-		if len(head) > stderrHead {
-			head = head[:stderrHead]
-		}
-		if len(head) == 0 {
-			return fmt.Errorf("%w: exit %d", ErrDecrypt, exitErr.ExitCode())
-		}
-		return fmt.Errorf("%w: exit %d: %s", ErrDecrypt, exitErr.ExitCode(), head)
+		return fmt.Errorf("%w: exit %d", ErrDecrypt, exitErr.ExitCode())
 	}
 	return fmt.Errorf("%w: %v", ErrDecrypt, err)
-}
-
-// boundedWriter keeps at most max bytes of what is written to it, discarding
-// the rest. It caps sops stderr so a wrapped error can never grow without
-// bound and can never carry more than a short head.
-type boundedWriter struct {
-	max int
-	buf *bytes.Buffer
-}
-
-func (b *boundedWriter) Write(p []byte) (int, error) {
-	if room := b.max - b.buf.Len(); room > 0 {
-		if len(p) <= room {
-			b.buf.Write(p)
-		} else {
-			b.buf.Write(p[:room])
-		}
-	}
-	// Report the full length so the child process never blocks on a full pipe.
-	return len(p), nil
 }

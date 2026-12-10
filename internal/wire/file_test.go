@@ -5,6 +5,7 @@ package wire
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -110,6 +111,10 @@ func TestRequireTmpfsRefusesPersistentDir(t *testing.T) {
 	err := WriteBytesFile(filepath.Join(dir, "x"), "0:0", "0400", true, []byte("nope"))
 	if err == nil {
 		t.Fatal("expected refusal writing a secret to a non-tmpfs dir with requireTmpfs=true")
+	}
+	// The daemon classifies the refusal by this sentinel, so it must be wrapped.
+	if !errors.Is(err, ErrNotTmpfs) {
+		t.Fatalf("refusal %v does not wrap ErrNotTmpfs", err)
 	}
 }
 

@@ -4,6 +4,7 @@
 package wire
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -146,6 +147,10 @@ func parseMode(mode string) (os.FileMode, error) {
 	return os.FileMode(v) & os.ModePerm, nil
 }
 
+// ErrNotTmpfs is the refusal to write a secret file to a filesystem other than
+// tmpfs or ramfs. It names no value, so a caller may classify on it.
+var ErrNotTmpfs = errors.New("filesystem is not tmpfs or ramfs")
+
 // checkTmpfs confirms dir sits on a tmpfs or ramfs mount, the only backings
 // where a secret file never touches persistent disk. Any other filesystem is
 // refused. A statfs failure is refused too: the writer fails closed rather than
@@ -159,6 +164,6 @@ func checkTmpfs(dir string) error {
 	case unix.TMPFS_MAGIC, unix.RAMFS_MAGIC:
 		return nil
 	default:
-		return fmt.Errorf("wire: refusing to write secret to %q: filesystem 0x%x is not tmpfs or ramfs", dir, uint64(st.Type))
+		return fmt.Errorf("wire: refusing to write secret to %q: filesystem 0x%x: %w", dir, uint64(st.Type), ErrNotTmpfs)
 	}
 }
