@@ -21,6 +21,7 @@ is unproven, honestly.
 | Runtime fault surfacing (Watch / List / Inspect) via the run seam | proven (L2, fault injection) | `internal/daemon/runtime_faults_test.go` |
 | Socket trust models stay distinct (hook request refused on the client socket) | proven (L3 guard with negative fixture, and L2 via the run seam) | `internal/daemon/trustmodel_guard_test.go` |
 | Hook delivery over the separate hook socket on Podman | harness updated, not yet re-run live | nested-Podman harness |
+| Volume name confined to the volume mount root (`berm.volume`, and the `berm-<service>` default) | proven (L1 parse, L2 start event and reconcile) | `internal/daemon/volumename_test.go` |
 | Rootless Podman, daemon + hook end to end | unproven | needs a real rootless Podman host |
 | cgroup v1 peer-auth | compile-only (unit fixtures) | live proof is cgroup v2 |
 

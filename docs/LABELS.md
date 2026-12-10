@@ -43,7 +43,7 @@ All label values are strings. Booleans are `"true"` / `"false"`.
 | `berm.name` | string | compose service name | The service identity. Keys the default source and the scoping identity. Replicas (duplicate service names) deliberately share one identity and one set of grants. |
 | `berm.source` | source name | service name | The default source that every bare `KEY` ref and every whole-source render resolves against. Must match the source-name shape below. A reference to a source not in `berm.yml` is a validation error (`missing_source`), never a silent empty delivery. |
 | `berm.delivery` | enum | `BERM_DEFAULT_DELIVERY` | One of `client`, `hook`, `volume`. No inference beyond the default. Env delivery requires `client`. |
-| `berm.volume` | string | `berm-<service>` | The tmpfs mount name used in volume-mode delivery. |
+| `berm.volume` | string | `berm-<service>` | The tmpfs mount name used in volume-mode delivery. One path component: an empty name, `.`, `..`, or any `/` is `malformed`, and so is a `berm.name` with a `/` when the default name is used. |
 
 The delivery mechanism resolves in this order: the `berm.delivery` label, else
 `BERM_DEFAULT_DELIVERY`, else the per-runtime default (Docker `client`, Podman
@@ -232,7 +232,7 @@ class tokens, as they appear in `berm status`, `berm validate`, and the digest:
 | `env_wrong_mechanism` | An env delivery under `hook` or `volume`. |
 | `all_cross_service` | `berm.env=all` against a source the container does not own. |
 | `rotate_reserved` | The reserved `berm.rotate` label. |
-| `malformed` | A syntactically invalid value: a bad enum, a non-numeric owner, a non-octal mode, a relative path, or an unparseable ref. |
+| `malformed` | A syntactically invalid value: a bad enum, a non-numeric owner, a non-octal mode, a relative path, an unparseable ref, or a volume name that is not one path component. |
 | `bad_config` | No resolvable delivery mechanism, or no resolvable service identity. |
 
 ## Worked examples

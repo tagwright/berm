@@ -82,6 +82,9 @@ func Parse(labels map[string]string) (ContainerSpec, error) {
 			}
 			spec.Delivery = m
 		case suffix == "volume":
+			if err := CheckVolumeName(val); err != nil {
+				return ContainerSpec{}, err
+			}
 			spec.Volume = val
 		case suffix == "owner":
 			if !ownerPattern.MatchString(val) {
@@ -156,6 +159,20 @@ func Parse(labels map[string]string) (ContainerSpec, error) {
 	}
 
 	return spec, nil
+}
+
+// CheckVolumeName reports whether name is a volume-mode tmpfs mount name the
+// daemon may join under its volume mount root: exactly one path component, so
+// the write lands in one named volume directly under that root. An empty name,
+// "." and "..", and any name holding a "/" are a ClassMalformed error. It
+// covers both the berm.volume label and the berm-<service> default, whose
+// service part comes from berm.name.
+func CheckVolumeName(name string) *Error {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
+		return newError(ClassMalformed, map[string]string{"volume": name},
+			"volume name %q must be one path component: not empty, not . or .., and no /", name)
+	}
+	return nil
 }
 
 // mergeDoorways strips the two recognized prefixes and merges the results into

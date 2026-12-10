@@ -12,6 +12,7 @@ import (
 	"github.com/tagwright/core/runtime"
 
 	"github.com/tagwright/berm/internal/delivery"
+	"github.com/tagwright/berm/internal/label"
 	"github.com/tagwright/berm/internal/peerauth"
 	"github.com/tagwright/berm/internal/resolve"
 	"github.com/tagwright/berm/internal/wire"
@@ -133,7 +134,10 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) {
 		if rerr != nil || plan == nil || plan.Mechanism != delivery.MechVolume {
 			continue
 		}
-		volName := volumeName(c, plan.Service)
+		volName, verr := volumeName(c, plan.Service)
+		if verr != nil {
+			continue // the start-event path alerts it
+		}
 		mountPath := filepath.Join(d.volRoot, volName)
 		// Only a volume the operator mounted into the daemon can be written.
 		if _, err := os.Stat(mountPath); err != nil {
@@ -222,7 +226,11 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 	unlock := d.locks.lock(c.ID)
 	defer unlock()
 
-	volName := volumeName(c, plan.Service)
+	volName, verr := volumeName(c, plan.Service)
+	if verr != nil {
+		d.alertValidation(ctx, c.ID, plan.Service, verr)
+		return
+	}
 	mountPath := filepath.Join(d.volRoot, volName)
 	dplan := plan.ToDelivery()
 
@@ -243,13 +251,20 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 }
 
 // volumeName resolves the tmpfs mount name for volume mode: the berm.volume
-// label under either recognized prefix, else the default berm-<service>.
-func volumeName(c runtime.Container, service string) string {
+// label under either recognized prefix, else the default berm-<service>. The
+// result is checked to be one path component, so joining it under the volume
+// mount root can never reach outside that root. A label value is already
+// checked at parse time; the check here also covers the default name, whose
+// service part comes from berm.name. A failure is a ClassMalformed label error.
+func volumeName(c runtime.Container, service string) (string, error) {
+	name := "berm-" + service
 	if v := c.Labels["berm.volume"]; v != "" {
-		return v
+		name = v
+	} else if v := c.Labels["tagwright.secret.volume"]; v != "" {
+		name = v
 	}
-	if v := c.Labels["tagwright.secret.volume"]; v != "" {
-		return v
+	if err := label.CheckVolumeName(name); err != nil {
+		return "", err
 	}
-	return "berm-" + service
+	return name, nil
 }
