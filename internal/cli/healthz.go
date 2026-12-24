@@ -57,11 +57,11 @@ func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) 
 		return fmt.Errorf("berm healthz: unreadable delivery errors")
 	}
 	if len(standing) > 0 {
-		fmt.Fprintf(w, "berm: unhealthy: %d standing delivery error(s), no secret was delivered for:\n", len(standing))
+		fmt.Fprintf(w, "berm: unhealthy: %d standing error(s), berm cannot deliver secrets to:\n", len(standing))
 		for _, l := range standing {
 			fmt.Fprintf(w, "  %s\n", l)
 		}
-		return fmt.Errorf("berm healthz: %d standing delivery error(s)", len(standing))
+		return fmt.Errorf("berm healthz: %d standing error(s)", len(standing))
 	}
 	fmt.Fprintf(w, "berm: healthy: reconcile loop last beat %s ago (threshold %s)\n",
 		age.Round(time.Millisecond), staleAfter)

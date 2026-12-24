@@ -48,7 +48,7 @@ import (
 func faultDaemon(rt runtime.Runtime) (*Daemon, *syncBuffer) {
 	buf := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	return &Daemon{rt: rt, log: log}, buf
+	return &Daemon{rt: rt, log: log, now: time.Now}, buf
 }
 
 func TestWatchOnce_RuntimeWatchErrorSurfaces(t *testing.T) {

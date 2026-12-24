@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +37,9 @@ type deliveryFailure struct {
 	class   string
 	sig     string // the source ciphertext signature the failure was seen with
 	at      time.Time
+	// hadManifest is whether the volume already held a manifest when the delivery
+	// failed, so the manifest seen later says nothing about this failure.
+	hadManifest bool
 	// label marks a standing label or source error found by the reconcile, as
 	// against a failed delivery. The reconcile replaces these each pass, so one
 	// clears when the error does, and a delivery failure is left to its own
@@ -69,11 +73,11 @@ func (s *failureStore) hold(id, sig string, now time.Time, backoff time.Duration
 // record stores a failure and reports whether it is new news: a first failure,
 // a changed source, or a changed class. A retry that fails the same way is not,
 // so the caller stays quiet.
-func (s *failureStore) record(id, service, class, sig string, now time.Time) bool {
+func (s *failureStore) record(id, service, class, sig string, hadManifest bool, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, ok := s.byCont[id]
-	s.byCont[id] = deliveryFailure{service: service, class: class, sig: sig, at: now}
+	s.byCont[id] = deliveryFailure{service: service, class: class, sig: sig, hadManifest: hadManifest, at: now}
 	return !ok || prev.sig != sig || prev.class != class
 }
 
@@ -85,15 +89,19 @@ type standingError struct {
 // sync brings the store in line with one completed reconcile pass. standing is
 // the label and source errors that pass found, keyed by container, and live is
 // every container the runtime listed. A label error no longer standing clears,
-// and any failure of a container that is gone clears with it. It returns the
-// errors that are new this pass, sorted by container, so the caller logs each
-// once rather than on every tick.
-func (s *failureStore) sync(standing map[string]deliveryFailure, live map[string]struct{}, now time.Time) []standingError {
+// and any failure of a container that is gone clears with it. began is when the
+// pass started, before its listing: a failure recorded after that by a start
+// event may belong to a container too new for the listing, so it is kept. It
+// returns the errors that are new this pass, sorted by container, so the caller
+// logs each once rather than on every tick.
+func (s *failureStore) sync(standing map[string]deliveryFailure, live map[string]struct{}, began time.Time) []standingError {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, f := range s.byCont {
 		if _, ok := live[id]; !ok {
-			delete(s.byCont, id)
+			if !f.at.After(began) {
+				delete(s.byCont, id)
+			}
 			continue
 		}
 		if _, ok := standing[id]; !ok && f.label {
@@ -106,7 +114,7 @@ func (s *failureStore) sync(standing map[string]deliveryFailure, live map[string
 		if !ok || !prev.label || prev.class != f.class || prev.service != f.service {
 			added = append(added, standingError{id: id, service: f.service, class: f.class})
 		}
-		f.label, f.at = true, now
+		f.label, f.at = true, began
 		s.byCont[id] = f
 	}
 	sort.Slice(added, func(i, j int) bool { return added[i].id < added[j].id })
@@ -117,6 +125,40 @@ func (s *failureStore) clear(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.byCont, id)
+}
+
+// clearIfDelivered clears a container's delivery failure when its volume has
+// since been filled by another container that shares it, or from outside the
+// daemon. The manifest has to be news (there was none when the delivery failed,
+// or the source has changed since) and has to list exactly what this container
+// declared, from the sources as they are now. A manifest that proves less than
+// that leaves the failure standing.
+func (d *Daemon) clearIfDelivered(id string, plan delivery.Plan, manifestPath string) {
+	f, ok := d.fails.delivery(id)
+	if !ok || (f.hadManifest && f.sig == d.sourceSignature(plan)) {
+		return
+	}
+	want, err := delivery.BuildManifest(plan, d.opener, d.now())
+	if err != nil {
+		return
+	}
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return
+	}
+	got, err := delivery.ParseManifest(data)
+	if err != nil || !slices.Equal(got.Files, want.Files) || !slices.Equal(got.Renders, want.Renders) {
+		return
+	}
+	d.fails.clear(id)
+}
+
+// delivery returns the container's standing delivery failure, if it has one.
+func (s *failureStore) delivery(id string) (deliveryFailure, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, ok := s.byCont[id]
+	return f, ok && !f.label
 }
 
 // lines renders the standing failures, one sorted line each.

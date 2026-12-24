@@ -128,6 +128,7 @@ func (d *Daemon) reconcilePass(ctx context.Context) {
 // errors for `berm healthz` and cleared when the error goes or the container
 // does. Every other container is still served.
 func (d *Daemon) reconcileVolumes(ctx context.Context) error {
+	began := d.now()
 	containers, err := d.rt.List(ctx)
 	if err != nil {
 		d.log.Warn("reconcile list failed", "err", err.Error())
@@ -139,7 +140,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 		live[c.ID] = struct{}{}
 		svc, err := peerauth.ServiceName(c)
 		if err != nil {
-			standing[c.ID] = deliveryFailure{service: containerLabelName(c), class: "conflicting_name"}
+			standing[c.ID] = deliveryFailure{service: containerLabelName(c), class: label.ClassCrossPrefixConflict.String()}
 			continue
 		}
 		plan, rerr := resolve.Resolve(resolve.Input{
@@ -176,6 +177,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 		manifestPath := filepath.Join(mountPath, filepath.Base(wire.DefaultManifestPath))
 		if _, err := os.Stat(manifestPath); err == nil {
 			d.populating.forget(c.ID)
+			d.clearIfDelivered(c.ID, plan.ToDelivery(), manifestPath)
 			continue
 		}
 		if d.populating.first(c.ID, c.State) {
@@ -183,7 +185,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 		}
 		d.pushVolume(ctx, plan, c)
 	}
-	for _, id := range d.fails.sync(standing, live, d.now()) {
+	for _, id := range d.fails.sync(standing, live, began) {
 		d.log.Warn("standing label or source error", "container", id.id, "service", id.service, "class", id.class)
 	}
 	d.populating.retain(live)
@@ -301,8 +303,9 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 	if d.fails.hold(c.ID, sig, now, d.retryBackoff) {
 		return
 	}
+	_, merr := os.Stat(filepath.Join(mountPath, filepath.Base(wire.DefaultManifestPath)))
 	if err := delivery.ApplyVolume(ctx, dplan, d.opener, mountPath, now); err != nil {
-		if d.fails.record(c.ID, plan.Service, failureClass(err), sig, now) {
+		if d.fails.record(c.ID, plan.Service, failureClass(err), sig, merr == nil, now) {
 			d.alertValidation(ctx, c.ID, plan.Service, err)
 		}
 		d.writeDeliveryErrors()

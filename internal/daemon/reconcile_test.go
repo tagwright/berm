@@ -282,6 +282,92 @@ func TestReconcileStandingErrorClearsWhenContainerGoes(t *testing.T) {
 	}
 }
 
+// listHookRuntime runs a step between the container listing and the rest of the
+// pass, so a test can hold an event in the gap the pass and the event loop share.
+type listHookRuntime struct {
+	*runtimetest.Runtime
+	after func()
+}
+
+func (r *listHookRuntime) List(ctx context.Context) ([]runtime.Container, error) {
+	l, err := r.Runtime.List(ctx)
+	if step := r.after; step != nil {
+		r.after = nil
+		step()
+	}
+	return l, err
+}
+
+// TestStartFailureDuringPassIsKept pins that a delivery that fails for a
+// container started after the pass took its listing is not dropped as a container
+// that has gone. The pass cannot find it again when its volume is not mounted
+// into the daemon, so dropping it would lose it for good.
+func TestStartFailureDuringPassIsKept(t *testing.T) {
+	f := newServeFixture(t)
+	clock := time.Unix(1735689600, 0).UTC()
+	f.d.now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
+	f.cfg.Sources["late"] = config.Source{File: "/nonexistent/late.sops.env", Format: "dotenv"}
+	f.d.rt = &listHookRuntime{Runtime: f.rt, after: func() {
+		addContainer(f.rt, runtime.Container{
+			ID: "cid-late", Name: "/late", Service: "late", State: "running", Labels: volumeLabels(nil),
+		})
+		f.d.handleEvent(context.Background(), runtime.Event{Type: runtime.EventStart, ID: "cid-late"})
+	}}
+	for i := 1; i <= 2; i++ {
+		if errs := f.pass(t); len(errs) != 1 || !strings.Contains(errs[0], "container=cid-late") {
+			t.Fatalf("pass %d: standing errors = %q, want one naming cid-late", i, errs)
+		}
+	}
+}
+
+// TestSharedVolumeFailureClears pins that two containers sharing one volume both
+// leave the report once the source is mended, though only one of them is written
+// (the manifest is there by the time the pass reaches the other), and that a
+// manifest that does not cover what a container declared clears nothing.
+func TestSharedVolumeFailureClears(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+		want int
+	}{
+		{"same secrets", "DB_PASSWORD", 0},
+		{"a key the source lacks", "NOT_THERE", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newServeFixture(t)
+			f.op.sources = map[string]memSource{}
+			addContainer(f.rt, runtime.Container{
+				ID: "cid-worker", Name: "/worker", Service: "worker", State: "running",
+				Labels: volumeLabels(map[string]string{"berm.name": "webapp", "berm.file.pgpass.from": tc.key,
+					"berm.file.pgpass.path": "/run/berm/" + tc.key}),
+			})
+			f.rt.Containers[0].Labels["berm.file.pgpass.path"] = "/run/berm/DB_PASSWORD"
+			if errs := f.pass(t); len(errs) != 2 {
+				t.Fatalf("standing errors = %q, want both containers", errs)
+			}
+			f.op.set("webapp", "hash-2", map[string]string{"DB_PASSWORD": "second-value-abcdef"})
+			errs := f.pass(t)
+			if !f.served("webapp") {
+				t.Fatal("the mended source was not delivered")
+			}
+			if len(errs) != tc.want {
+				t.Errorf("after the fix standing errors = %q, want %d", errs, tc.want)
+			}
+		})
+	}
+}
+
+// TestFailedRedeliveryStaysStanding pins that a delivery that fails on a restart
+// is not cleared by the manifest of the delivery before it.
+func TestFailedRedeliveryStaysStanding(t *testing.T) {
+	f := newServeFixture(t)
+	f.pass(t)
+	f.d.fails.record("cid-webapp", "webapp", "decrypt_failed", "webapp=hash-1", true, f.d.now())
+	if errs := f.pass(t); len(errs) != 1 || !strings.Contains(errs[0], "class=decrypt_failed") {
+		t.Fatalf("standing errors = %q, want the failed redelivery", errs)
+	}
+}
+
 // TestReconcileConflictingNameIsStanding pins that a container whose two berm
 // name labels disagree, which has no service name to resolve, is still named.
 func TestReconcileConflictingNameIsStanding(t *testing.T) {
@@ -291,8 +377,8 @@ func TestReconcileConflictingNameIsStanding(t *testing.T) {
 		Labels: volumeLabels(map[string]string{"berm.name": "one", "tagwright.secret.name": "two"}),
 	})
 	errs := f.pass(t)
-	if len(errs) != 1 || !strings.Contains(errs[0], "container=cid-twice") || !strings.Contains(errs[0], "class=conflicting_name") {
-		t.Fatalf("standing errors = %q, want one naming cid-twice and conflicting_name", errs)
+	if len(errs) != 1 || !strings.Contains(errs[0], "container=cid-twice") || !strings.Contains(errs[0], "class=cross_prefix_conflict") {
+		t.Fatalf("standing errors = %q, want one naming cid-twice and cross_prefix_conflict", errs)
 	}
 }
 
