@@ -23,9 +23,13 @@ import (
 // error is what drives the command's non-zero exit.
 //
 // A standing volume delivery error (a failed decrypt, a missing key, a refused
-// target) also reports unhealthy while it stands, naming the container, service
-// and failure class, so a container whose secrets were not delivered pages
-// through the health signal and clears when the delivery next succeeds. No
+// target) also reports unhealthy while it stands, and so does a standing label
+// or source error (a label that does not parse, a source that is not defined),
+// naming the container, service and failure class, so a container whose secrets
+// were not delivered pages through the health signal and clears when the
+// delivery next succeeds, the error is fixed, or the container is gone. The
+// heartbeat itself only advances on a reconcile pass that could list the
+// containers, so a runtime that has gone away reads unhealthy as a stale beat. No
 // compose in deploy/ gates an app on this daemon being healthy, so an unhealthy
 // report never blocks another app's start.
 //

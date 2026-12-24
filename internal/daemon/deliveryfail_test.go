@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tagwright/core/runtime"
+	"github.com/tagwright/core/runtime/runtimetest"
 
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
@@ -57,6 +58,7 @@ func (o *standingFailOpener) openCount() int {
 
 type failFixture struct {
 	d      *Daemon
+	rt     *runtimetest.Runtime
 	op     *standingFailOpener
 	sink   *fakeSink
 	logs   *bytes.Buffer
@@ -92,7 +94,7 @@ func newFailFixture(t *testing.T) *failFixture {
 	clock := time.Unix(1735689600, 0).UTC()
 	logs := &bytes.Buffer{}
 	sink := &fakeSink{}
-	f := &failFixture{op: op, sink: sink, logs: logs, now: &clock, hbPath: hb, mount: mount}
+	f := &failFixture{rt: rt, op: op, sink: sink, logs: logs, now: &clock, hbPath: hb, mount: mount}
 	d, err := New(Config{
 		Runtime: rt, Berm: cfg, Opener: op, Sink: sink,
 		VolumeMountRoot:   volRoot,
@@ -174,5 +176,49 @@ func TestDeliveryFailureIsPublishedForHealthz(t *testing.T) {
 	errs, err = ReadDeliveryErrors(f.hbPath)
 	if err != nil || len(errs) != 0 {
 		t.Fatalf("after destroy: errs=%q err=%v, want none", errs, err)
+	}
+}
+
+// TestReconcileLogsPopulatingOncePerContainerAndCause pins that the notice that
+// a volume with no manifest is being populated is logged once for a container
+// whose delivery keeps failing, not on every 2s tick, and again when the cause
+// changes (here the container's state).
+func TestReconcileLogsPopulatingOncePerContainerAndCause(t *testing.T) {
+	f := newFailFixture(t)
+	ctx := context.Background()
+
+	for i := 0; i < 5; i++ {
+		*f.now = f.now.Add(2 * time.Second)
+		f.d.reconcileVolumes(ctx)
+	}
+	if got := strings.Count(f.logs.String(), "populating"); got != 1 {
+		t.Errorf("populating lines over 5 ticks = %d, want 1", got)
+	}
+
+	f.rt.Containers[0].State = "restarting"
+	f.d.reconcileVolumes(ctx)
+	f.d.reconcileVolumes(ctx)
+	if got := strings.Count(f.logs.String(), "populating"); got != 2 {
+		t.Errorf("populating lines after the state changed = %d, want 2", got)
+	}
+}
+
+// TestDeliveryFailureClearsWhenContainerGoes pins that a standing delivery
+// failure leaves the report when its container is removed, even if no destroy
+// event reached the daemon (a dropped watch, say).
+func TestDeliveryFailureClearsWhenContainerGoes(t *testing.T) {
+	f := newFailFixture(t)
+	ctx := context.Background()
+
+	f.d.reconcileVolumes(ctx)
+	f.d.beat()
+	if errs, _ := ReadDeliveryErrors(f.hbPath); len(errs) != 1 {
+		t.Fatalf("delivery errors = %q, want one", errs)
+	}
+	f.rt.Containers = nil
+	f.d.reconcileVolumes(ctx)
+	f.d.beat()
+	if errs, err := ReadDeliveryErrors(f.hbPath); err != nil || len(errs) != 0 {
+		t.Errorf("after the container went: errs=%q err=%v, want none", errs, err)
 	}
 }

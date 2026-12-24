@@ -7,10 +7,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -260,6 +262,88 @@ func sopsEncrypt(t *testing.T, dir, recipient, sopsType string, plaintext []byte
 		t.Fatalf("write ciphertext: %v", err)
 	}
 }
+
+// --- in-memory opener -------------------------------------------------------
+
+// memOpener is an Opener over in-memory dotenv sources, so a reconcile test can
+// deliver for real and then change a source without sops or age. set replaces a
+// source's plaintext and ciphertext hash together, the way a rotated file would.
+// It is safe for concurrent use.
+type memOpener struct {
+	mu      sync.Mutex
+	sources map[string]memSource
+}
+
+type memSource struct {
+	vals map[string]string
+	hash string
+}
+
+func newMemOpener() *memOpener { return &memOpener{sources: map[string]memSource{}} }
+
+func (o *memOpener) set(name, hash string, vals map[string]string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sources[name] = memSource{vals: vals, hash: hash}
+}
+
+func (o *memOpener) OpenSource(_ context.Context, name string) (backend.Opened, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	s, ok := o.sources[name]
+	if !ok {
+		return nil, backend.ErrSourceMissing
+	}
+	return memOpened{vals: s.vals}, nil
+}
+
+func (o *memOpener) SourceCipherHash(name string) (string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	s, ok := o.sources[name]
+	if !ok {
+		return "", backend.ErrSourceMissing
+	}
+	return s.hash, nil
+}
+
+type memOpened struct{ vals map[string]string }
+
+func (o memOpened) Format() backend.SourceFormat { return backend.FormatDotenv }
+
+func (o memOpened) Keys() ([]string, error) {
+	keys := make([]string, 0, len(o.vals))
+	for k := range o.vals {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func (o memOpened) Value(key string) ([]byte, error) {
+	v, ok := o.vals[key]
+	if !ok {
+		return nil, backend.ErrNoSuchKey
+	}
+	return []byte(v), nil
+}
+
+func (o memOpened) WriteValue(dst io.Writer, key string) (int64, error) {
+	v, ok := o.vals[key]
+	if !ok {
+		return 0, backend.ErrNoSuchKey
+	}
+	n, err := dst.Write([]byte(v))
+	return int64(n), err
+}
+
+func (o memOpened) Payload() ([]byte, error) { return nil, backend.ErrWrongFormat }
+
+func (o memOpened) WritePayload(io.Writer) (int64, error) { return 0, backend.ErrWrongFormat }
+
+func (o memOpened) Close() error { return nil }
+
+var _ delivery.Opener = (*memOpener)(nil)
 
 // tmpfsDir returns a tmpfs-backed temp dir under /dev/shm, skipping the test if
 // /dev/shm is not available (the volume path requires tmpfs).

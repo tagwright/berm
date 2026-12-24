@@ -189,6 +189,7 @@ type Daemon struct {
 
 	sticky       *stickyStore
 	fails        *failureStore
+	populating   *onceLog
 	retryBackoff time.Duration
 	locks        *keyedMutex
 
@@ -282,6 +283,7 @@ func New(cfg Config) (*Daemon, error) {
 		now:            now,
 		sticky:         newStickyStore(),
 		fails:          newFailureStore(),
+		populating:     newOnceLog(),
 		retryBackoff:   retryBackoff,
 		locks:          newKeyedMutex(),
 	}

@@ -5,8 +5,10 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/tagwright/core/runtime"
@@ -80,6 +82,7 @@ func (d *Daemon) watchOnce(ctx context.Context) {
 // manifest is absent, so a volume it has already populated is skipped, and it
 // resolves labels against berm.yml but does not alert on a validation failure
 // here (the start-event path owns alerting), to avoid an alert every interval.
+// It does record the failure as a standing error for `berm healthz`.
 // It populates only volume-mode containers whose named volume the operator
 // mounted into the daemon, which is the same precondition start-event delivery
 // needs, so it never touches a container it could not already serve.
@@ -87,12 +90,7 @@ func (d *Daemon) runReconcile(ctx context.Context) {
 	if d.reconcileEvery <= 0 {
 		return
 	}
-	d.reconcileVolumes(ctx)
-	// Beat only after a pass completes, so the heartbeat advances solely while the
-	// reconcile goroutine is genuinely running. A pass that hangs (a wedged
-	// runtime socket, say) never reaches this line, so the heartbeat goes stale
-	// and `berm healthz` reports the daemon unhealthy though its PID lives on.
-	d.beat()
+	d.reconcilePass(ctx)
 	t := time.NewTicker(d.reconcileEvery)
 	defer t.Stop()
 	for {
@@ -100,10 +98,22 @@ func (d *Daemon) runReconcile(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			d.reconcileVolumes(ctx)
-			d.beat()
+			d.reconcilePass(ctx)
 		}
 	}
+}
+
+// reconcilePass runs one reconcile and beats the heartbeat only if it completed.
+// The beat advances solely while the reconcile goroutine is genuinely running
+// and the runtime answers. A pass that hangs (a wedged runtime socket, say)
+// never reaches the beat, and neither does one whose container listing failed
+// (the Docker API gone), so the heartbeat goes stale and `berm healthz` reports
+// the daemon unhealthy though its PID lives on.
+func (d *Daemon) reconcilePass(ctx context.Context) {
+	if err := d.reconcileVolumes(ctx); err != nil {
+		return
+	}
+	d.beat()
 }
 
 // reconcileVolumes lists every container and populates any volume-mode berm
@@ -111,15 +121,25 @@ func (d *Daemon) runReconcile(ctx context.Context) {
 // manifest. It is List-driven (labels and state come back with the listing, so
 // no per-container inspect), and it resolves and decrypts only for the volume
 // containers that still need populating.
-func (d *Daemon) reconcileVolumes(ctx context.Context) {
+//
+// A failed listing is returned, so the caller does not beat the heartbeat for a
+// pass that saw nothing. A container whose labels or sources do not resolve is
+// skipped and recorded as a standing error, published beside the delivery
+// errors for `berm healthz` and cleared when the error goes or the container
+// does. Every other container is still served.
+func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 	containers, err := d.rt.List(ctx)
 	if err != nil {
 		d.log.Warn("reconcile list failed", "err", err.Error())
-		return
+		return fmt.Errorf("reconcile: list containers: %w", err)
 	}
+	live := make(map[string]struct{}, len(containers))
+	standing := map[string]deliveryFailure{}
 	for _, c := range containers {
+		live[c.ID] = struct{}{}
 		svc, err := peerauth.ServiceName(c)
 		if err != nil {
+			standing[c.ID] = deliveryFailure{service: containerLabelName(c), class: "conflicting_name"}
 			continue
 		}
 		plan, rerr := resolve.Resolve(resolve.Input{
@@ -129,14 +149,20 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) {
 			Config:          d.berm,
 			DefaultDelivery: d.defDeliv,
 		})
-		// Not berm-enabled, or a validation error: the start-event path handles
-		// alerting. Reconcile stays silent so it cannot storm the sink.
-		if rerr != nil || plan == nil || plan.Mechanism != delivery.MechVolume {
+		// A validation error: the start-event path alerts it, so reconcile stays
+		// quiet to avoid an alert every interval, but it records the error so it
+		// stands in the health report until it is fixed.
+		if rerr != nil {
+			standing[c.ID] = deliveryFailure{service: svc, class: errorClass(rerr)}
 			continue
+		}
+		if plan == nil || plan.Mechanism != delivery.MechVolume {
+			continue // not berm-enabled, or not volume mode
 		}
 		volName, verr := volumeName(c, plan.Service)
 		if verr != nil {
-			continue // the start-event path alerts it
+			standing[c.ID] = deliveryFailure{service: plan.Service, class: errorClass(verr)}
+			continue
 		}
 		mountPath := filepath.Join(d.volRoot, volName)
 		// Only a volume the operator mounted into the daemon can be written.
@@ -144,14 +170,43 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) {
 			continue
 		}
 		// Skip a volume already populated: the manifest is the ready signal, so
-		// its presence means this container has been served.
+		// its presence means this container has been served. A source that
+		// changed since is not rewritten here: berm does not reload a delivered
+		// secret, and `berm stale` reports the difference.
 		manifestPath := filepath.Join(mountPath, filepath.Base(wire.DefaultManifestPath))
 		if _, err := os.Stat(manifestPath); err == nil {
+			d.populating.forget(c.ID)
 			continue
 		}
-		d.log.Info("reconcile: populating a created-but-not-started volume container", "container", c.ID, "service", plan.Service)
+		if d.populating.first(c.ID, c.State) {
+			d.log.Info("reconcile: populating a volume that has no manifest", "container", c.ID, "service", plan.Service, "state", c.State)
+		}
 		d.pushVolume(ctx, plan, c)
 	}
+	for _, id := range d.fails.sync(standing, live, d.now()) {
+		d.log.Warn("standing label or source error", "container", id.id, "service", id.service, "class", id.class)
+	}
+	d.populating.retain(live)
+	return nil
+}
+
+// errorClass names a failure by its class token: the label class of a
+// classified validation error, else the delivery class from failureClass.
+func errorClass(err error) string {
+	if le, ok := label.AsError(err); ok {
+		return le.Class.String()
+	}
+	return failureClass(err)
+}
+
+// containerLabelName names a container for a standing error when its berm.name
+// labels conflict, so no resolved service name exists: the compose service, else
+// the container name.
+func containerLabelName(c runtime.Container) string {
+	if c.Service != "" {
+		return c.Service
+	}
+	return strings.TrimPrefix(c.Name, "/")
 }
 
 // handleEvent dispatches one lifecycle event.

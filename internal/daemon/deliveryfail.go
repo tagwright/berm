@@ -36,6 +36,11 @@ type deliveryFailure struct {
 	class   string
 	sig     string // the source ciphertext signature the failure was seen with
 	at      time.Time
+	// label marks a standing label or source error found by the reconcile, as
+	// against a failed delivery. The reconcile replaces these each pass, so one
+	// clears when the error does, and a delivery failure is left to its own
+	// retry and clear.
+	label bool
 }
 
 // failureStore remembers each container's last failed volume delivery, so a
@@ -58,7 +63,7 @@ func (s *failureStore) hold(id, sig string, now time.Time, backoff time.Duration
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, ok := s.byCont[id]
-	return ok && f.sig == sig && now.Sub(f.at) < backoff
+	return ok && !f.label && f.sig == sig && now.Sub(f.at) < backoff
 }
 
 // record stores a failure and reports whether it is new news: a first failure,
@@ -70,6 +75,42 @@ func (s *failureStore) record(id, service, class, sig string, now time.Time) boo
 	prev, ok := s.byCont[id]
 	s.byCont[id] = deliveryFailure{service: service, class: class, sig: sig, at: now}
 	return !ok || prev.sig != sig || prev.class != class
+}
+
+// standingError is one label or source error newly seen by a reconcile pass.
+type standingError struct {
+	id, service, class string
+}
+
+// sync brings the store in line with one completed reconcile pass. standing is
+// the label and source errors that pass found, keyed by container, and live is
+// every container the runtime listed. A label error no longer standing clears,
+// and any failure of a container that is gone clears with it. It returns the
+// errors that are new this pass, sorted by container, so the caller logs each
+// once rather than on every tick.
+func (s *failureStore) sync(standing map[string]deliveryFailure, live map[string]struct{}, now time.Time) []standingError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, f := range s.byCont {
+		if _, ok := live[id]; !ok {
+			delete(s.byCont, id)
+			continue
+		}
+		if _, ok := standing[id]; !ok && f.label {
+			delete(s.byCont, id)
+		}
+	}
+	var added []standingError
+	for id, f := range standing {
+		prev, ok := s.byCont[id]
+		if !ok || !prev.label || prev.class != f.class || prev.service != f.service {
+			added = append(added, standingError{id: id, service: f.service, class: f.class})
+		}
+		f.label, f.at = true, now
+		s.byCont[id] = f
+	}
+	sort.Slice(added, func(i, j int) bool { return added[i].id < added[j].id })
+	return added
 }
 
 func (s *failureStore) clear(id string) {
@@ -146,4 +187,44 @@ func ReadDeliveryErrors(heartbeatPath string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// onceLog remembers which cause a container's notice was last logged for, so a
+// line that would repeat on every reconcile tick is logged once per container
+// and cause. It is safe for concurrent use.
+type onceLog struct {
+	mu   sync.Mutex
+	seen map[string]string
+}
+
+func newOnceLog() *onceLog { return &onceLog{seen: map[string]string{}} }
+
+// first reports whether this is the first time the container has been noted for
+// this cause, and remembers it.
+func (o *onceLog) first(id, cause string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if prev, ok := o.seen[id]; ok && prev == cause {
+		return false
+	}
+	o.seen[id] = cause
+	return true
+}
+
+// forget drops a container, so a later cause is logged again.
+func (o *onceLog) forget(id string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.seen, id)
+}
+
+// retain drops every container the runtime no longer lists.
+func (o *onceLog) retain(live map[string]struct{}) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for id := range o.seen {
+		if _, ok := live[id]; !ok {
+			delete(o.seen, id)
+		}
+	}
 }

@@ -5,12 +5,17 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tagwright/core/runtime"
+	"github.com/tagwright/core/runtime/runtimetest"
 
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
@@ -157,4 +162,69 @@ func TestReconcileLoopWritesAndAdvancesHeartbeat(t *testing.T) {
 	if !fresh {
 		t.Error("a running daemon must read as fresh")
 	}
+}
+
+// flakyListRuntime is the shared fake with a container listing that a test can
+// switch off and on while the reconcile loop runs, as the runtime API going away
+// and coming back. The switch is atomic so the loop and the test do not race.
+type flakyListRuntime struct {
+	*runtimetest.Runtime
+	down atomic.Bool
+}
+
+func (r *flakyListRuntime) List(ctx context.Context) ([]runtime.Container, error) {
+	if r.down.Load() {
+		return nil, errors.New("runtime api gone")
+	}
+	return r.Runtime.List(ctx)
+}
+
+// TestHeartbeatStopsWhileRuntimeListFails pins that the heartbeat is a claim that
+// the daemon can see its containers. While the container listing fails (the
+// Docker API gone) a pass beats nothing, so the beat goes stale and healthz
+// reports the daemon unhealthy within the stale threshold, and it reads healthy
+// again once the listing works.
+func TestHeartbeatStopsWhileRuntimeListFails(t *testing.T) {
+	// The probe's stale threshold must stay inside the six seconds the daemon is
+	// allowed to read healthy with no runtime.
+	if DefaultHeartbeatStaleAfter > 6*time.Second {
+		t.Fatalf("DefaultHeartbeatStaleAfter = %v, want at most 6s", DefaultHeartbeatStaleAfter)
+	}
+
+	rt := &flakyListRuntime{Runtime: newFakeRuntime()}
+	cfg := &config.Config{Sources: map[string]config.Source{}}
+	opener := delivery.NewConfigOpener(cfg, backend.NewSOPSAge(map[string]string{}))
+	hbPath := filepath.Join(t.TempDir(), "heartbeat")
+	d, err := New(Config{
+		Runtime: rt, Berm: cfg, Opener: opener, Sink: &fakeSink{},
+		LedgerPath:        filepath.Join(t.TempDir(), "ledger.json"),
+		ReconcileInterval: 5 * time.Millisecond,
+		HeartbeatPath:     hbPath,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); d.runReconcile(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	// A threshold far under the daemon's own, so the test need not wait seconds.
+	const staleAfter = 150 * time.Millisecond
+	stale := func() bool {
+		fresh, _, err := HeartbeatFresh(hbPath, time.Now(), staleAfter)
+		return err == nil && !fresh
+	}
+	fresh := func() bool {
+		fresh, _, err := HeartbeatFresh(hbPath, time.Now(), staleAfter)
+		return err == nil && fresh
+	}
+	waitFor(t, 2*time.Second, fresh, "a daemon that can list its containers never read healthy")
+
+	rt.down.Store(true)
+	waitFor(t, 3*time.Second, stale, "the heartbeat kept beating while the container listing failed")
+
+	rt.down.Store(false)
+	waitFor(t, 3*time.Second, fresh, "the heartbeat did not resume once the container listing worked")
 }
