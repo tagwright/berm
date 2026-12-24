@@ -166,8 +166,11 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 			continue
 		}
 		mountPath := filepath.Join(d.volRoot, volName)
-		// Only a volume the operator mounted into the daemon can be written.
+		// Only a volume the operator mounted into the daemon can be written. One
+		// that is not mounted can never be filled, and a container whose start waits
+		// for its manifest never starts to be alerted, so it is reported here.
 		if _, err := os.Stat(mountPath); err != nil {
+			standing[c.ID] = deliveryFailure{service: plan.Service, class: "volume_not_mounted"}
 			continue
 		}
 		// Skip a volume already populated: the manifest is the ready signal, so

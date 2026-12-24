@@ -368,6 +368,27 @@ func TestFailedRedeliveryStaysStanding(t *testing.T) {
 	}
 }
 
+// TestReconcileUnmountedVolumeIsStanding pins that a volume-mode container whose
+// volume is not mounted into the daemon is named, with no start event needed: its
+// secrets can never arrive, and a gated start never fires. It clears once the
+// volume is there.
+func TestReconcileUnmountedVolumeIsStanding(t *testing.T) {
+	f := newServeFixture(t)
+	f.op.set("nomount", "hash-n", map[string]string{"DB_PASSWORD": "second-value-abcdef"})
+	f.cfg.Sources["nomount"] = config.Source{File: "/nonexistent/nomount.sops.env", Format: "dotenv"}
+	addContainer(f.rt, runtime.Container{
+		ID: "cid-nomount", Name: "/nomount", Service: "nomount", State: "created", Labels: volumeLabels(nil),
+	})
+	errs := f.pass(t)
+	if len(errs) != 1 || !strings.Contains(errs[0], "container=cid-nomount") || !strings.Contains(errs[0], "class=volume_not_mounted") {
+		t.Fatalf("standing errors = %q, want one naming cid-nomount and volume_not_mounted", errs)
+	}
+	f.mountVolume(t, "nomount")
+	if errs := f.pass(t); len(errs) != 0 || !f.served("nomount") {
+		t.Errorf("once mounted: standing errors = %q, served = %v, want none and served", errs, f.served("nomount"))
+	}
+}
+
 // TestReconcileConflictingNameIsStanding pins that a container whose two berm
 // name labels disagree, which has no service name to resolve, is still named.
 func TestReconcileConflictingNameIsStanding(t *testing.T) {
