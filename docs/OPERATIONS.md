@@ -160,17 +160,21 @@ hook definition and worth understanding:
 - **The trigger is an OCI annotation, and the daemon resolves from presented
   annotations.** The `when.annotations` match fires the hook only for containers
   carrying the `berm.enable=true` OCI **annotation**. On current Podman a container
-  label is not surfaced as an annotation, so a hook-mode container carries
-  `berm.enable` in **both** places: as an annotation (the trigger) and as a label
-  (with the rest of the `berm.*` config, which the daemon reads). Set the
-  annotation with `--annotation berm.enable=true` (`podman run`) or the compose
-  `annotations:` block:
+  label is not surfaced as an annotation, so a hook-mode container carries its
+  whole `berm.*` config in **both** places: as annotations (the trigger, and what
+  the daemon delivers from) and as labels (what `berm status`, `berm validate` and
+  `berm healthz` see). With `berm.enable` alone as an annotation the hook fails and
+  the container does not start. Set annotations with `--annotation KEY=VALUE`
+  (`podman run`) or the compose `annotations:` block:
 
 ```yaml
   example-app:
     image: docker.io/library/postgres:16
     annotations:
       berm.enable: "true"
+      berm.name: "example-app"
+      berm.delivery: "hook"
+      berm.file.pgpass.from: "POSTGRES_PASSWORD"
     labels:
       berm.enable: "true"
       berm.name: "example-app"

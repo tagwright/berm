@@ -8,8 +8,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
+	"os"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
@@ -114,6 +118,51 @@ func TestHandleResolvesFromPresentedAnnotations(t *testing.T) {
 		}
 	}
 }
+
+// TestShippedExampleAppIsDelivered pins that the example app in the shipped Podman
+// compose file gets its secret from its annotations, the only thing the hook
+// presents, and that its labels say the same.
+func TestShippedExampleAppIsDelivered(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/hook/podman-compose.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Services map[string]struct {
+			Annotations map[string]string `yaml:"annotations"`
+			Labels      map[string]string `yaml:"labels"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	app := c.Services["example-app"]
+	cfg := &config.Config{Sources: map[string]config.Source{"example-app": {Format: "dotenv"}}}
+	b, err := NewHandler(cfg, shippedOpener{}, delivery.MechHook).Handle(context.Background(), cid, app.Annotations, time.Unix(1_700_000_000, 0))
+	if err != nil {
+		t.Fatalf("the hook would refuse the shipped example app: %v", err)
+	}
+	defer b.Destroy()
+	if len(b.Files) != 1 || b.Files[0].Path != "/run/berm/pgpass" {
+		t.Errorf("files = %+v, want /run/berm/pgpass alone", b.Files)
+	}
+	if !maps.Equal(app.Annotations, app.Labels) {
+		t.Errorf("annotations %v and labels %v differ", app.Annotations, app.Labels)
+	}
+}
+
+// shippedOpener serves any source and any key, so only the compose file decides.
+type shippedOpener struct{ fakeOpener }
+
+func (shippedOpener) OpenSource(context.Context, string) (backend.Opened, error) {
+	return shippedOpened{}, nil
+}
+func (shippedOpener) SourceCipherHash(string) (string, error) { return "sha256:1", nil }
+
+type shippedOpened struct{ fakeOpened }
+
+func (shippedOpened) Keys() ([]string, error)      { return []string{"POSTGRES_PASSWORD"}, nil }
+func (shippedOpened) Value(string) ([]byte, error) { return []byte("v"), nil }
 
 // TestHandleIdentityFromComposeAnnotation proves a hook-mode container with no
 // berm.name is identified by its compose-service annotation (the hook has no

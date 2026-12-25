@@ -53,14 +53,17 @@ services:
   # point postgres at the file explicitly with POSTGRES_PASSWORD_FILE (the
   # auto-set _FILE pointer is an env var and so is not available in hook mode).
   #
-  # berm.enable is set TWICE on purpose: as an OCI annotation (the hook trigger,
-  # since a label is not surfaced as an annotation on current Podman) and as a
-  # label alongside the rest of the berm.* config (what the daemon reads to
-  # resolve and deliver). The app image itself is still unchanged.
+  # The berm.* config is written TWICE on purpose. The hook sees annotations only
+  # (Podman does not pass it the labels), so what is not an annotation is not
+  # delivered. The labels are what the daemon's listing shows, so `berm status`,
+  # `berm validate` and `berm healthz` know the app. Keep the two the same.
   example-app:
     image: docker.io/library/postgres:16
     annotations:
       berm.enable: "true"
+      berm.name: "example-app"
+      berm.delivery: "hook"
+      berm.file.pgpass.from: "POSTGRES_PASSWORD"
     labels:
       berm.enable: "true"
       berm.name: "example-app"

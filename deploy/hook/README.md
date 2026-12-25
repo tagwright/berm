@@ -51,10 +51,11 @@ OCI state names. The keys and values in `when.annotations` are regexes, hence th
 The trigger is an OCI **annotation**, not a label: on current Podman a container
 label is NOT surfaced as an OCI annotation, so set the trigger with
 `--annotation berm.enable=true` (`podman run`) or the compose `annotations:`
-block. The berm **labels** the daemon reads for delivery (`berm.enable`,
-`berm.name`, `berm.file.*`, and so on) are separate and set as labels as usual, so
-a hook-mode container carries `berm.enable` in both places: as an annotation for
-the trigger and as a label (with the rest of the `berm.*` config) for the daemon.
+block. The hook hands the daemon the annotations and nothing else, so the rest of
+the `berm.*` config (`berm.name`, `berm.file.*`, and so on) has to be annotations
+too. Without them the hook fails and the container does not start. Set the same
+keys as labels as well: those are what `berm status`, `berm validate` and
+`berm healthz` see.
 
 The hook connects to the daemon's hook socket at its default
 `/run/berm-hook/berm-hook.sock`. The daemon serves hook requests only on that
