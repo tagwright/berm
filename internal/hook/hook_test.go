@@ -5,10 +5,13 @@ package hook
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/tagwright/berm/internal/wire"
 )
@@ -228,20 +231,162 @@ func TestWriteFilesUnderRootWithMergedRootPrefix(t *testing.T) {
 	}
 }
 
-// TestWriteIntoMountNSFailsClosed proves the setns path fails closed on a bad
-// pid rather than writing anywhere. It does NOT fake a live-Podman result: the
-// real setns-into-a-live-container write is proven in the nested-podman
-// integration phase.
-func TestWriteIntoMountNSFailsClosed(t *testing.T) {
+// TestWriteFilesUnderRootStaysInRoot pins that a symlink in the image cannot send
+// a secret out of the container: at the createContainer stage an absolute link is
+// followed from the host's root unless the hook resolves it itself.
+func TestWriteFilesUnderRootStaysInRoot(t *testing.T) {
+	dir, req := tmpfsTestDir(t)
+	host, root := filepath.Join(dir, "host"), filepath.Join(dir, "merged")
+	for _, d := range []string{host, filepath.Join(root, "var"), filepath.Join(root, "run"), filepath.Join(root, host)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As Debian ships it, then a link to a folder that the host has too, absolute
+	// and by climbing.
+	for link, target := range map[string]string{
+		"var/run": "/run",
+		"abs":     host,
+		"up":      "../../../../.." + host,
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]string{
+		"/var/run/berm/x": "run/berm/x",
+		"/abs/x":          host[1:] + "/x",
+		"/up/x":           host[1:] + "/x",
+		"/a/../../../b/x": "b/x",
+	} {
+		b := &wire.Bundle{}
+		b.Files = []wire.File{{Path: path, Owner: "0:0", Mode: "0400", Data: b.AddSecret([]byte("s"))}}
+		if err := WriteFilesUnderRoot(b, root, wire.DefaultManifestPath, req); err != nil {
+			t.Errorf("%s: %v", path, err)
+		}
+		b.Destroy()
+		if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+			t.Errorf("%s: not at %s in the container: %v", path, want, err)
+		}
+	}
+	if left, _ := os.ReadDir(host); len(left) > 0 {
+		t.Errorf("a secret reached the host's folder: %v", left)
+	}
+	if err := os.Symlink("loop", filepath.Join(root, "loop")); err != nil {
+		t.Fatal(err)
+	}
+	b := &wire.Bundle{}
+	b.Files = []wire.File{{Path: "/loop/x", Owner: "0:0", Mode: "0400"}}
+	if err := WriteFilesUnderRoot(b, root, wire.DefaultManifestPath, req); err == nil {
+		t.Error("a link to itself was accepted")
+	}
+	// A link that leads nowhere in the container, though its target exists on the
+	// host, fails. Nothing is created through it.
+	if err := os.RemoveAll(filepath.Join(root, host)); err != nil {
+		t.Fatal(err)
+	}
+	b.Files[0].Path = "/abs/x"
+	if err := WriteFilesUnderRoot(b, root, wire.DefaultManifestPath, req); err == nil {
+		t.Error("a link to nothing was accepted")
+	}
+	if left, _ := os.ReadDir(host); len(left) > 0 {
+		t.Errorf("a secret reached the host's folder: %v", left)
+	}
+}
+
+// TestWriteFilesUnderRootChecksTmpfsInRoot pins the tmpfs check on the folder the
+// container will see. Here the root is on disk, as a container's is where it
+// mounts nothing, and the link names a folder that is a tmpfs on the host only.
+func TestWriteFilesUnderRootChecksTmpfsInRoot(t *testing.T) {
+	host, req := tmpfsTestDir(t)
+	if !req {
+		t.Skip("needs a tmpfs at /dev/shm")
+	}
+	root := t.TempDir()
+	if err := os.Symlink(host, filepath.Join(root, "secrets")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, host), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	b := knownFileBundle()
 	defer b.Destroy()
-
-	if err := WriteIntoMountNS(b, 0, wire.DefaultManifestPath, true); err == nil {
-		t.Fatal("expected a refusal for a non-positive pid")
+	b.Files[0].Path = "/secrets/x"
+	err := WriteFilesUnderRoot(b, root, wire.DefaultManifestPath, true)
+	if !errors.Is(err, wire.ErrNotTmpfs) {
+		t.Errorf("err = %v, want the tmpfs refusal", err)
 	}
-	// A pid with no /proc/<pid>/ns/mnt (an implausibly high pid) must fail at the
-	// namespace open, not proceed to write.
-	if err := WriteIntoMountNS(b, 2147480000, wire.DefaultManifestPath, true); err == nil {
-		t.Fatal("expected a failure opening a nonexistent mount namespace")
+	for _, dir := range []string{host, filepath.Join(root, host)} {
+		if left, _ := os.ReadDir(dir); len(left) > 0 {
+			t.Errorf("a secret was written to %s: %v", dir, left)
+		}
+	}
+}
+
+// TestWriteFilesUnderRootRefusesTheHostRoot pins that a state whose root is the
+// runtime's own "/", under any name, or no absolute path, writes nothing.
+func TestWriteFilesUnderRootRefusesTheHostRoot(t *testing.T) {
+	host, req := tmpfsTestDir(t)
+	link := filepath.Join(t.TempDir(), "root")
+	if err := os.Symlink("/", link); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{"/", "/proc/self/root", link, "", "merged", filepath.Join(host, "gone")} {
+		b := &wire.Bundle{}
+		b.Files = []wire.File{{Path: filepath.Join(host, "x"), Owner: "0:0", Mode: "0400", Data: b.AddSecret([]byte("s"))}}
+		if err := WriteFilesUnderRoot(b, root, wire.DefaultManifestPath, req); err == nil {
+			t.Errorf("root %q was accepted", root)
+		}
+		b.Destroy()
+		if left, _ := os.ReadDir(host); len(left) > 0 {
+			t.Errorf("root %q: a secret reached the host's folder: %v", root, left)
+			os.RemoveAll(filepath.Join(host, "x"))
+		}
+	}
+}
+
+// TestWriteFilesUnderRootHoldsAgainstASwap pins that another container, one that
+// shares a volume on the path, cannot win by swapping a folder for a link between
+// the look and the write.
+func TestWriteFilesUnderRootHoldsAgainstASwap(t *testing.T) {
+	dir, req := tmpfsTestDir(t)
+	host, root := filepath.Join(dir, "host"), filepath.Join(dir, "merged")
+	vol, spare := filepath.Join(root, "vol"), filepath.Join(root, "spare")
+	for _, d := range []string{host, vol} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(host, spare); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = unix.Renameat2(unix.AT_FDCWD, vol, unix.AT_FDCWD, spare, unix.RENAME_EXCHANGE)
+			}
+		}
+	}()
+	written := 0
+	for range 2000 {
+		b := &wire.Bundle{}
+		b.Files = []wire.File{{Path: "/vol/x", Owner: "0:0", Mode: "0400", Data: b.AddSecret([]byte("s"))}}
+		if err := WriteFilesUnderRoot(b, root, wire.DefaultManifestPath, req); err == nil {
+			written++ // the link leads nowhere in the root, so the rest fail
+		}
+		b.Destroy()
+	}
+	close(stop)
+	<-done
+	if left, _ := os.ReadDir(host); len(left) > 0 {
+		t.Errorf("a secret reached the host's folder: %v", left)
+	}
+	if written == 0 {
+		t.Error("no write went through, so the swap was never tried")
 	}
 }

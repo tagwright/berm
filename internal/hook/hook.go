@@ -34,35 +34,36 @@
 // INSIDE the container's own mount namespace and set up the container's mounts
 // (the tmpfs the secret must land on), but has not yet pivot_root'd, so "/" is
 // still the runtime's root and the container's tmpfs paths live UNDER the
-// container rootfs. The OCI state at that stage carries a zero pid (the hook is
-// already in the namespace, there is nothing to setns into) and the container
-// rootfs path, so the write goes through WriteFilesUnderRoot with that rootfs as
-// the prefix. This was verified empirically against crun 1.28 / Podman 5.8 in
-// the nested-podman integration phase: the earlier createRuntime staging fired
-// host-side BEFORE the container mounts existed, so the write could not land on
-// the container tmpfs at all, which the integration pass caught and fixed.
+// container rootfs. The write goes through WriteFilesUnderRoot with the rootfs
+// path from the OCI state.
 //
-// WriteIntoMountNS (the setns path) remains for a host-side stage that hands a
-// valid container pid in the runtime's namespace (prestart on some runtimes):
-// there the hook enters the container's mount namespace by pid. cmd/berm-hook
-// selects between the two by whether the state carries a pid.
+// Two things follow from running before pivot_root, and both are security rules:
 //
-// What is proven now vs later. ParseState, ContainerRoot, and WriteFilesUnderRoot
-// are unit tested here against a sample OCI state and a real /dev/shm tmpfs. The
-// createContainer rootfs-prefixed write is proven end to end against a live
-// Podman in the nested-podman integration phase (test/integration/run-podman.sh).
-// WriteIntoMountNS's fail-closed behavior on a bad pid is asserted here.
+//   - The state's pid is never used, and the hook never enters a mount namespace.
+//     Per the OCI runtime spec, a hook run in the container's namespaces gets the
+//     pid as the container sees it. crun up to 1.30 passed 0 there and crun 1.31
+//     passes 1, which in the runtime's /proc (still mounted at this stage) names
+//     the HOST's init. Entering that namespace would put one container's secret on
+//     the host. The hook is in the right namespace already.
+//   - A symlink in the image is never followed from "/". The kernel would resolve
+//     an absolute one, such as Debian's /var/run -> /run, from the host's root,
+//     and the host's /run is a tmpfs that passes the tmpfs check. openDirInRoot
+//     resolves every link inside the container's root.
+//
+// An earlier stage fails closed: at createRuntime the container's tmpfs is not
+// there yet, so the destination is the rootfs on disk and the tmpfs check refuses
+// it.
 package hook
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -83,9 +84,9 @@ const DefaultTimeout = 30 * time.Second
 
 // State is the subset of the OCI runtime State (the JSON the runtime pipes to a
 // hook on stdin) that the hook needs. Per the OCI runtime spec the state
-// carries the container id, its status, the pid of the container process (in the
-// runtime's pid namespace, which for a root hook is the host), the bundle path,
-// and the container's annotations.
+// carries the container id, its status, a pid, the bundle path, and the
+// container's annotations. PID is parsed and never acted on: whose pid it is
+// depends on the stage and the runtime, see the package comment.
 type State struct {
 	OCIVersion string `json:"ociVersion"`
 	ID         string `json:"id"`
@@ -182,65 +183,115 @@ func Fetch(ctx context.Context, sockPath, containerID string, annotations map[st
 	return bundle, nil
 }
 
-// WriteFilesUnderRoot writes every file in the bundle at filepath.Join(root,
-// file.Path) with the bundle's numeric owner and octal mode, then writes the
-// manifest last at join(root, manifestPath). This is the byte-writing core,
-// tested directly against a tmpfs temp dir. In production root is "/" (the write
-// runs inside the container's mount namespace, where the tmpfs paths are the
-// container's own absolute paths); a test passes a temp-dir root to land the
-// files under an inspectable prefix.
+// WriteFilesUnderRoot writes every file in the bundle at its path under root, the
+// container's root filesystem, with the bundle's numeric owner and octal mode,
+// then writes the manifest last at manifestPath under root. No path and no link in
+// the image leads outside root.
 //
 // requireTmpfs enforces the no-plaintext-on-persistent-disk contract and is
 // always set in production. Each write is temp-then-rename, so a failed write
 // publishes nothing.
 func WriteFilesUnderRoot(b *wire.Bundle, root, manifestPath string, requireTmpfs bool) error {
+	rootfd, err := openRoot(root)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(rootfd)
 	for _, f := range b.Files {
-		dst := filepath.Join(root, f.Path)
-		if err := wire.WriteBytesFile(dst, f.Owner, f.Mode, requireTmpfs, f.Data); err != nil {
+		if err := writeInRoot(rootfd, f.Path, f.Owner, f.Mode, requireTmpfs, f.Data); err != nil {
 			return fmt.Errorf("hook: write file %q: %w", f.Path, err)
 		}
 	}
 	if len(b.Manifest) > 0 {
-		if err := wire.WriteBytesFile(filepath.Join(root, manifestPath), "0:0", "0444", requireTmpfs, b.Manifest); err != nil {
+		if err := writeInRoot(rootfd, manifestPath, "0:0", "0444", requireTmpfs, b.Manifest); err != nil {
 			return fmt.Errorf("hook: write manifest: %w", err)
 		}
 	}
 	return nil
 }
 
-// WriteIntoMountNS enters the mount namespace of the container process pid and
-// writes the bundle's files at their tmpfs paths there, before PID 1 runs. It is
-// the production write path. The setns step requires the container to declare a
-// tmpfs mount at the secret paths (so the write lands on a real tmpfs, not the
-// rootfs), and requires the hook to run privileged, which is the pre-start
-// admission model Podman's hooks_dir provides.
-//
-// The OS thread is locked and deliberately never unlocked: after setns into
-// another mount namespace a thread cannot be safely returned to Go's pool, so it
-// is tainted and left to die when the short-lived, one-container hook process
-// exits. This is why the byte-writing is factored into WriteFilesUnderRoot,
-// which is unit tested without a live namespace; the setns call itself is proven
-// in the nested-podman integration phase.
-func WriteIntoMountNS(b *wire.Bundle, pid int, manifestPath string, requireTmpfs bool) error {
-	if pid <= 0 {
-		return fmt.Errorf("hook: refusing setns for non-positive pid %d", pid)
+// openRoot opens the container's root filesystem. It refuses the runtime's own
+// root, by any name: at the stage berm runs in, that is the host's, and a write
+// "under" it is a write to the host.
+func openRoot(root string) (int, error) {
+	if !filepath.IsAbs(root) {
+		return -1, fmt.Errorf("hook: the container root %q is not an absolute path", root)
 	}
-
-	// Open the namespace handle before touching the thread, so a bad pid fails
-	// without tainting an OS thread.
-	nsPath := fmt.Sprintf("/proc/%d/ns/mnt", pid)
-	fd, err := unix.Open(nsPath, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("hook: open container mount ns %s: %w", nsPath, err)
+		return -1, fmt.Errorf("hook: open the container root %q: %w", root, err)
 	}
-	defer unix.Close(fd)
+	var st, host unix.Stat_t
+	if err := errors.Join(unix.Fstat(fd, &st), unix.Stat("/", &host)); err != nil {
+		unix.Close(fd)
+		return -1, fmt.Errorf("hook: compare the container root %q with the host's: %w", root, err)
+	}
+	if st.Dev == host.Dev && st.Ino == host.Ino {
+		unix.Close(fd)
+		return -1, fmt.Errorf("hook: the container root %q is the host's own root, refusing to write there", root)
+	}
+	return fd, nil
+}
 
-	runtime.LockOSThread()
-	// No UnlockOSThread on purpose: the thread is tainted by the setns below.
-	if err := unix.Setns(fd, unix.CLONE_NEWNS); err != nil {
-		return fmt.Errorf("hook: setns into container mount ns (pid %d): %w", pid, err)
+// writeInRoot writes one file at path as the container will see it. The folder is
+// opened once, inside the root, and everything after goes through that handle.
+func writeInRoot(rootfd int, path, owner, mode string, requireTmpfs bool, data []byte) error {
+	path = filepath.Join("/", path)
+	dirfd, err := openDirInRoot(rootfd, filepath.Dir(path))
+	if err != nil {
+		return err
 	}
-	// Now inside the container's mount namespace: the tmpfs paths are the
-	// container's own absolute paths, so write with no root prefix.
-	return WriteFilesUnderRoot(b, "/", manifestPath, requireTmpfs)
+	defer unix.Close(dirfd)
+	_, err = wire.WriteTmpfsFileAt(dirfd, path, owner, mode, requireTmpfs, func(w io.Writer) (int64, error) {
+		n, werr := w.Write(data)
+		return int64(n), werr
+	})
+	return err
+}
+
+// openDirInRoot opens the absolute, clean path dir inside rootfd and creates what
+// is missing of it. The kernel does the resolving, with rootfd as "/" for every
+// absolute link and every "..", so another process that swaps a folder for a link
+// meanwhile gains nothing. Needs Linux 5.6. An older kernel, or a link that leads
+// nowhere, is an error and nothing is written.
+func openDirInRoot(rootfd int, dir string) (int, error) {
+	fd, err := openat2InRoot(rootfd, dir)
+	if !errors.Is(err, unix.ENOENT) || dir == "/" {
+		return fd, err
+	}
+	parent, err := openDirInRoot(rootfd, filepath.Dir(dir))
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(parent)
+	// mkdirat does not follow a link at the last part, so it creates inside parent
+	// or not at all.
+	if err := unix.Mkdirat(parent, filepath.Base(dir), 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+		return -1, fmt.Errorf("create %q in the container: %w", dir, err)
+	}
+	return openat2InRoot(rootfd, dir)
+}
+
+func openat2InRoot(rootfd int, dir string) (int, error) {
+	how := unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	// The kernel answers EAGAIN when a rename elsewhere on the host crosses a ".."
+	// it is resolving, and asks to be called again.
+	var fd int
+	var err error
+	for range 32 {
+		fd, err = unix.Openat2(rootfd, dir, &how)
+		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, unix.ENOSYS):
+		return -1, fmt.Errorf("resolve %q in the container: the kernel has no openat2, berm-hook needs Linux 5.6 or newer: %w", dir, err)
+	case err != nil:
+		return -1, fmt.Errorf("resolve %q in the container: %w", dir, err)
+	}
+	return fd, nil
 }

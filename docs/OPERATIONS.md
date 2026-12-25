@@ -154,7 +154,9 @@ hook definition and worth understanding:
   host-side before the container's mounts exist, so the tmpfs the secret must land
   on is not present. `createContainer` runs the hook inside the container's own
   mount namespace after the mounts are set up but before `pivot_root`, and
-  `berm-hook` writes the files under the container rootfs the OCI state names.
+  `berm-hook` writes the files under the container rootfs the OCI state names. Every
+  link in the image is resolved inside that rootfs, which needs Linux 5.6 or newer on
+  the host. On an older kernel the hook says so and the container does not start.
 - **The trigger is an OCI annotation, and the daemon resolves from presented
   annotations.** The `when.annotations` match fires the hook only for containers
   carrying the `berm.enable=true` OCI **annotation**. On current Podman a container

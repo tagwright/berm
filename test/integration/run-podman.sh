@@ -264,7 +264,7 @@ setup_podman() {
 }
 
 # ==========================================================================
-# PHASE 1: HOOK mode end to end (the deferred setns/mount-ns write, live)
+# PHASE 1: HOOK mode end to end (the write into the mount namespace, live)
 # ==========================================================================
 phase_hook_happy() {
   log "HOOK: end-to-end file injection into the container's own mount ns before PID 1"

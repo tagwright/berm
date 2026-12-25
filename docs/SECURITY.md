@@ -101,6 +101,15 @@ owner plus grants, files-only). The hook is a trusted, privileged host-side inje
 the operator installs, so the trust boundary is the operator's control of the host,
 which is where it already sits.
 
+The hook runs as root, inside the container's mount namespace and before
+`pivot_root`, so `/` is still the host's there. An image could carry a link such as
+`/var/run` to `/run`, which the kernel would follow to the host's `/run`. So
+`berm-hook` has the kernel resolve every path with the container's root as `/`
+(`openat2` with `RESOLVE_IN_ROOT`, Linux 5.6 or newer), and checks for a tmpfs and
+writes through that one open folder. It never enters another mount namespace and
+never acts on the pid in the OCI state. When it can't resolve a path that way, it
+writes nothing and the container does not start.
+
 That boundary is enforced by a separate socket. The daemon serves the hook request
 only on its hook socket, which it opens only when the operator names one with
 `--hook-socket` and which the operator binds to a host path no app container

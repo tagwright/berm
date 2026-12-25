@@ -4,6 +4,7 @@
 package wire
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,24 @@ const dirMode os.FileMode = 0o755
 // Production always sets requireTmpfs. A test on a CI container without a tmpfs
 // mount may clear it, at the cost of that one guarantee, and must say so.
 func WriteTmpfsFile(path, owner, mode string, requireTmpfs bool, produce func(io.Writer) (int64, error)) (int64, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, dirMode); err != nil {
+		return 0, fmt.Errorf("wire: create parent dir for %q: %w", path, err)
+	}
+	fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, fmt.Errorf("wire: open parent dir for %q: %w", path, err)
+	}
+	defer unix.Close(fd)
+	return WriteTmpfsFileAt(fd, path, owner, mode, requireTmpfs, produce)
+}
+
+// WriteTmpfsFileAt is WriteTmpfsFile for a caller that already holds the
+// destination directory open as dirfd. The tmpfs check, the temp file and the
+// rename all go through that one descriptor, so nothing that changes on the way
+// to the directory can move the secret elsewhere. Only the last part of path is
+// used for the write. The rest is for the error text.
+func WriteTmpfsFileAt(dirfd int, path, owner, mode string, requireTmpfs bool, produce func(io.Writer) (int64, error)) (int64, error) {
 	uid, gid, err := parseOwner(owner)
 	if err != nil {
 		return 0, err
@@ -52,29 +71,25 @@ func WriteTmpfsFile(path, owner, mode string, requireTmpfs bool, produce func(io
 	if err != nil {
 		return 0, err
 	}
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, dirMode); err != nil {
-		return 0, fmt.Errorf("wire: create parent dir for %q: %w", path, err)
-	}
 	if requireTmpfs {
-		if err := checkTmpfs(dir); err != nil {
+		if err := checkTmpfs(dirfd, filepath.Dir(path)); err != nil {
 			return 0, err
 		}
 	}
 
-	tmp, err := os.CreateTemp(dir, ".berm-*.tmp")
+	tmpName := ".berm-" + rand.Text() + ".tmp"
+	tfd, err := unix.Openat(dirfd, tmpName, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return 0, fmt.Errorf("wire: create temp for %q: %w", path, err)
 	}
-	tmpName := tmp.Name()
+	tmp := os.NewFile(uintptr(tfd), tmpName)
 	// From here every early return must clean up the temp so a failed delivery
 	// never leaves a plaintext fragment behind.
 	published := false
 	defer func() {
 		if !published {
 			tmp.Close()
-			os.Remove(tmpName)
+			_ = unix.Unlinkat(dirfd, tmpName, 0)
 		}
 	}()
 
@@ -94,7 +109,7 @@ func WriteTmpfsFile(path, owner, mode string, requireTmpfs bool, produce func(io
 	if err := tmp.Close(); err != nil {
 		return n, fmt.Errorf("wire: close %q: %w", path, err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := unix.Renameat(dirfd, tmpName, dirfd, filepath.Base(path)); err != nil {
 		return n, fmt.Errorf("wire: publish %q: %w", path, err)
 	}
 	published = true
@@ -151,13 +166,13 @@ func parseMode(mode string) (os.FileMode, error) {
 // tmpfs or ramfs. It names no value, so a caller may classify on it.
 var ErrNotTmpfs = errors.New("filesystem is not tmpfs or ramfs")
 
-// checkTmpfs confirms dir sits on a tmpfs or ramfs mount, the only backings
-// where a secret file never touches persistent disk. Any other filesystem is
-// refused. A statfs failure is refused too: the writer fails closed rather than
+// checkTmpfs confirms the open directory dirfd, named dir in the error, sits on a
+// tmpfs or ramfs mount, the only backings where a secret file never touches
+// persistent disk. Any other filesystem is refused. A statfs failure is refused too: the writer fails closed rather than
 // write a secret to a filesystem it could not verify.
-func checkTmpfs(dir string) error {
+func checkTmpfs(dirfd int, dir string) error {
 	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
+	if err := unix.Fstatfs(dirfd, &st); err != nil {
 		return fmt.Errorf("wire: statfs %q to verify tmpfs: %w", dir, err)
 	}
 	switch st.Type {
