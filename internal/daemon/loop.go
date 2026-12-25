@@ -202,7 +202,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 		// changed since is not rewritten here: berm does not reload a delivered
 		// secret, and `berm stale` reports the difference.
 		manifestPath := filepath.Join(mountPath, filepath.Base(wire.DefaultManifestPath))
-		if _, err := os.Stat(manifestPath); err == nil {
+		if manifestThere(manifestPath) {
 			d.populating.forget(c.ID)
 			d.clearIfDelivered(c.ID, plan.ToDelivery(), manifestPath)
 			continue
@@ -331,9 +331,9 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 	if d.fails.hold(c.ID, sig, now, d.retryBackoff) {
 		return
 	}
-	_, merr := os.Stat(filepath.Join(mountPath, filepath.Base(wire.DefaultManifestPath)))
+	had := manifestThere(filepath.Join(mountPath, filepath.Base(wire.DefaultManifestPath)))
 	if err := delivery.ApplyVolume(ctx, dplan, d.opener, mountPath, now); err != nil {
-		if d.fails.record(c.ID, plan.Service, failureClass(err), sig, merr == nil, now) {
+		if d.fails.record(c.ID, plan.Service, failureClass(err), sig, had, now) {
 			d.alertValidation(ctx, c.ID, plan.Service, err)
 		}
 		d.writeDeliveryErrors()
@@ -349,6 +349,15 @@ func (d *Daemon) pushVolume(ctx context.Context, plan *resolve.Plan, c runtime.C
 	}
 	d.recordInjection(m)
 	d.writeDeliveryErrors()
+}
+
+// manifestThere reports whether a volume holds a manifest. An app can put anything
+// in its place, so only a plain file counts and a link is not followed, as in
+// delivery.ReadManifest. berm then fills the volume, and its own manifest replaces
+// what is there.
+func manifestThere(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // volumeName resolves the tmpfs mount name for volume mode: the berm.volume

@@ -6,10 +6,12 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
+	"github.com/tagwright/berm/internal/delivery"
 )
 
 // TestReconcilePopulatesCreatedButNotStartedVolumeContainer pins the integration
@@ -444,4 +447,78 @@ func TestReconcileChangedSourceIsNotRewritten(t *testing.T) {
 		drift[0].InjectedHash != "hash-1" || drift[0].CurrentHash != "hash-2" {
 		t.Errorf("stale drift = %+v, want one entry for cid-webapp/webapp hash-1 -> hash-2", drift)
 	}
+}
+
+// TestReconcileTakesOnlyAPlainManifest pins that what an app puts in the manifest's
+// place does not pass for one: berm fills the volume, and when it can't put its
+// manifest there it says so.
+func TestReconcileTakesOnlyAPlainManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		put    func(path string) error
+		served bool
+	}{
+		{"a link to a file", func(p string) error {
+			return errors.Join(os.WriteFile(p+"2", []byte("{}"), 0o644), os.Symlink("manifest2", p))
+		}, true},
+		{"a link that leads nowhere", func(p string) error { return os.Symlink("gone", p) }, true},
+		{"a pipe", func(p string) error { return syscall.Mkfifo(p, 0o644) }, true},
+		{"a folder", func(p string) error { return os.Mkdir(p, 0o755) }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newServeFixture(t)
+			path := filepath.Join(f.vols, "berm-webapp", "manifest")
+			if err := tc.put(path); err != nil {
+				t.Fatal(err)
+			}
+			errs := f.pass(t)
+			if !tc.served {
+				if len(errs) != 1 || !strings.Contains(errs[0], "container=cid-webapp") {
+					t.Errorf("standing errors = %q, want one that names cid-webapp", errs)
+				}
+				return
+			}
+			if len(errs) != 0 {
+				t.Errorf("standing errors = %q, want none", errs)
+			}
+			if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() {
+				t.Errorf("manifest = %v (%v), want berm's own plain file", fi, err)
+			}
+			if b, err := os.ReadFile(filepath.Join(f.vols, "berm-webapp", "pgpass")); string(b) != "first-value-abcdef" {
+				t.Errorf("the secret = %q (%v), want it delivered", b, err)
+			}
+		})
+	}
+}
+
+// TestLinkIsNoManifestOfBefore pins that a link in the manifest's place, while a
+// delivery fails on a start, does not count as a manifest that was there before. The
+// one that another container's delivery then writes is news, and clears the failure.
+func TestLinkIsNoManifestOfBefore(t *testing.T) {
+	f := newServeFixture(t)
+	f.pass(t)
+	path := filepath.Join(f.vols, "berm-webapp", "manifest")
+	if err := errors.Join(os.Rename(path, path+"2"), os.Symlink("manifest2", path)); err != nil {
+		t.Fatal(err)
+	}
+	works := f.d.opener
+	f.d.opener = noDecrypt{works}
+	f.d.handleStart(context.Background(), "cid-webapp")
+	if n := len(f.d.fails.lines()); n != 1 {
+		t.Fatalf("%d standing failures after a failed start, want 1", n)
+	}
+	f.d.opener = works
+	if err := os.Rename(path+"2", path); err != nil { // a plain manifest, as another container's delivery leaves it
+		t.Fatal(err)
+	}
+	if errs := f.pass(t); len(errs) != 0 {
+		t.Errorf("standing errors = %q, want none", errs)
+	}
+}
+
+// noDecrypt knows every source's hash and opens none, like berm with a wrong key.
+type noDecrypt struct{ delivery.Opener }
+
+func (noDecrypt) OpenSource(context.Context, string) (backend.Opened, error) {
+	return nil, backend.ErrDecrypt
 }
