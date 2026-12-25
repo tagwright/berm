@@ -6,12 +6,16 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/tagwright/berm/internal/delivery"
 	"github.com/tagwright/berm/internal/hookd"
@@ -92,30 +96,13 @@ type roleListener struct {
 	role socketRole
 }
 
-// listen binds a berm socket at path for role, with tight permissions. The
-// parent directory is created 0700 and the socket itself is chmod 0600, so only
-// a process the operator granted socket access (the container's own uid, or
-// root) can connect. A stale socket file from a previous run is removed first.
+// listen binds a berm socket at path for role, with tight permissions: the
+// parent directory is created 0700 and the socket is 0600, so only a process the
+// operator granted socket access (the container's own uid, or root) can connect.
 func (s *server) listen(path string, role socketRole) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	// Remove a stale socket so bind does not fail with "address in use".
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	addr, err := net.ResolveUnixAddr("unix", path)
+	ln, err := bindSocket(path)
 	if err != nil {
-		return err
-	}
-	ln, err := net.ListenUnix("unix", addr)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		ln.Close()
-		return err
+		return fmt.Errorf("daemon: can't make the %s socket at %s: %w%s", role, path, err, socketAdvice(err))
 	}
 	s.mu.Lock()
 	s.lns = append(s.lns, roleListener{ln: ln, role: role})
@@ -124,6 +111,48 @@ func (s *server) listen(path string, role socketRole) error {
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+// bindSocket makes the socket at path. The folder can hold anything: a socket of
+// the last run, what an app put there through a writable mount, or the empty folder
+// Docker makes for a mount of a socket that is not there yet. All of those are
+// removed, a link itself and never what it leads to. A folder with something in it
+// stays, and berm does not start.
+func bindSocket(path string) (*net.UnixListener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	// The mode is set on the open socket before bind, which gives it to the file it
+	// makes. A chmod of the path afterwards would follow a link put there meanwhile.
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var err error
+		if cerr := c.Control(func(fd uintptr) { err = unix.Fchmod(int(fd), 0o600) }); cerr != nil {
+			return cerr
+		}
+		return err
+	}}
+	ln, err := lc.Listen(context.Background(), "unix", path)
+	if err != nil {
+		return nil, err
+	}
+	return ln.(*net.UnixListener), nil
+}
+
+// socketAdvice says what to do about a socket that can't be made, for the causes
+// whose own error text does not.
+func socketAdvice(err error) string {
+	switch {
+	case errors.Is(err, unix.ENOTEMPTY):
+		return ". A folder with something in it is in the socket's place. Remove it and start berm again"
+	case errors.Is(err, unix.EROFS):
+		return ". berm has to write in that folder, so berm's own mount of it can't be read-only. Only the apps' mounts are"
+	case errors.Is(err, unix.EADDRINUSE):
+		return ". Something else was put there while berm started. Find out what writes in that folder, then start berm again"
+	}
+	return ""
 }
 
 // serve runs one accept loop per bound socket until ctx is cancelled or the

@@ -149,6 +149,9 @@ Client mode (the Docker primary):
 - An env-delivered secret (with `berm.env.acknowledge`) is present in the app
   process `/proc/1/environ` and ABSENT from `docker inspect`.
 - A binary whole-payload delivery is byte-exact on tmpfs.
+- berm does not start, and says why, when its own mount of the folder is read-only or
+  when a folder with something in it is where the socket goes. It starts when a link is
+  there.
 
 Volume mode:
 

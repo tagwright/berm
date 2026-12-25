@@ -91,7 +91,7 @@ cleanup() {
   for c in $(docker ps -aq --filter "name=berm-itest-" 2>/dev/null); do
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
-  docker volume rm -f "$SOCK_VOL" "$STATE_VOL" "$TMPFS_VOL" "$LINK_VOL" "$OTHER_VOL" "$GOCACHE_VOL" >/dev/null 2>&1 || true
+  docker volume rm -f "$SOCK_VOL" "$STATE_VOL" "$TMPFS_VOL" "$LINK_VOL" "$OTHER_VOL" berm-itest-sock2 "$GOCACHE_VOL" >/dev/null 2>&1 || true
   docker rmi -f "$APPIMG" >/dev/null 2>&1 || true
   if [ "${RM_IMG:-0}" = "1" ]; then docker rmi -f "$IMG" >/dev/null 2>&1 || true; fi
   rm -rf "$SRC" "$KEYS" "$OUT" 2>/dev/null || true
@@ -302,6 +302,41 @@ phase_client_happy() {
   # The file secret value must not appear in inspect either (it never should).
   local inspall; inspall="$(docker inspect berm-itest-svcenv 2>/dev/null)"
   assert_absent "client happy: file secret ABSENT from docker inspect" "$inspall" "$V_FILEVAL"
+}
+
+# ==========================================================================
+# CLIENT mode: the folder berm makes its socket in. berm needs it writable and free,
+# and takes the place of a link that is there.
+# ==========================================================================
+phase_socket_folder() {
+  log "CLIENT: the folder with berm's socket"
+  local out rc NAME=berm-itest-second VOL=berm-itest-sock2
+  second_berm() { # mount options, then the socket's path. berm runs on where it should not start, so it gets 10 s
+    out="$(timeout 10 docker run --rm --name "$NAME" --network none \
+      -v /var/run/docker.sock:/var/run/docker.sock:ro -v "$ITEST/berm.yml":/etc/berm/berm.yml:ro \
+      -v "$VOL":/run/berm-sock"$1" -e BERM_SOURCES_ROOT=/var/lib/berm/sources \
+      "$IMG" daemon --config /etc/berm/berm.yml --socket /run/berm-sock/berm.sock 2>&1)"
+    rc=$?
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+  }
+  in_vol() { docker run --rm --network none -v "$VOL":/s "$APPIMG" sh -c "$1"; }
+  docker volume create "$VOL" >/dev/null
+
+  second_berm :ro
+  assert_rc "socket folder, read-only for berm itself: berm does not start" 1 "$rc"
+  assert_contains "socket folder, read-only for berm itself: and says what to change" "$out" "berm's own mount of it can't be read-only"
+
+  in_vol 'mkdir -p /s/berm.sock/kept'
+  second_berm ""
+  assert_rc "socket folder, a full folder in the socket's place: berm does not start" 1 "$rc"
+  assert_contains "socket folder, a full folder in the socket's place: and says what to do" "$out" "A folder with something in it is in the socket's place"
+  assert_eq "socket folder, a full folder in the socket's place: berm left it alone" "kept" "$(in_vol 'ls /s/berm.sock')"
+
+  in_vol 'rm -r /s/berm.sock && echo other > /s/other && chmod 644 /s/other && ln -s other /s/berm.sock'
+  second_berm ""
+  assert_contains "socket folder, a link in the socket's place: berm starts" "$out" "berm daemon started"
+  assert_eq "socket folder, a link in the socket's place: the file it led to is as it was" "644 other" "$(in_vol 'echo $(stat -c %a /s/other) $(cat /s/other)')"
+  docker volume rm "$VOL" >/dev/null
 }
 
 # ==========================================================================
@@ -796,6 +831,7 @@ assert_healthz() { # desc expected-rc needle command...
 main() {
   setup
   phase_client_happy
+  phase_socket_folder
   phase_binary
   phase_isolation
   phase_grants

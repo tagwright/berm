@@ -6,14 +6,20 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tagwright/core/runtime"
+	"golang.org/x/sys/unix"
 
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
@@ -321,4 +327,125 @@ func TestServerValidationErrorAlertsNoValue(t *testing.T) {
 	assertNoValue(t, "wire refusal", err.Error(), ungrantedVal)
 	assertNoValue(t, "alert", sink.text(), ungrantedVal)
 	assertNoValue(t, "daemon log", logBuf.String(), ungrantedVal)
+}
+
+// TestSocketHasItsModeFromTheStart pins that the socket is 0600 the moment it
+// appears, and that berm changes no mode by path afterwards. What stands at the path
+// by then may be a link that an app put there.
+func TestSocketHasItsModeFromTheStart(t *testing.T) {
+	dir := t.TempDir()
+	in, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(in)
+	if _, err := unix.InotifyAddWatch(in, dir, unix.IN_CREATE|unix.IN_ATTRIB); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &server{}
+	path := filepath.Join(dir, "berm.sock")
+	if err := s.listen(path, roleClient); err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+
+	buf := make([]byte, 4096)
+	n, err := unix.Read(in, buf)
+	if err != nil {
+		t.Fatalf("no event for the new socket: %v", err)
+	}
+	// Each event is the watch, a mask, a cookie and the length of the name after it.
+	var masks []uint32
+	for b := buf[:n]; len(b) >= unix.SizeofInotifyEvent; {
+		masks = append(masks, binary.NativeEndian.Uint32(b[4:]))
+		b = b[unix.SizeofInotifyEvent+binary.NativeEndian.Uint32(b[12:]):]
+	}
+	if !slices.Equal(masks, []uint32{unix.IN_CREATE}) {
+		t.Errorf("events = %#x, want one IN_CREATE and no change of mode after it", masks)
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode() != os.ModeSocket|0o600 {
+		t.Errorf("mode = %v, want a socket with 0600", fi.Mode())
+	}
+}
+
+// TestSocketReplacesWhatIsInItsPlace pins that berm starts whatever it finds where
+// its socket goes, short of a folder with something in it, and that what a link
+// leads to is left as it was.
+func TestSocketReplacesWhatIsInItsPlace(t *testing.T) {
+	for name, put := range map[string]func(path, other string) error{
+		"nothing": func(string, string) error { return nil },
+		"the socket of a berm that was killed": func(p, _ string) error {
+			fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+			if err != nil {
+				return err
+			}
+			defer unix.Close(fd)
+			return unix.Bind(fd, &unix.SockaddrUnix{Name: p})
+		},
+		"a link to a file":               func(p, other string) error { return os.Symlink(other, p) },
+		"a link that leads nowhere":      func(p, other string) error { return os.Symlink(other+"-gone", p) },
+		"a pipe":                         func(p, _ string) error { return syscall.Mkfifo(p, 0o644) },
+		"the empty folder Docker leaves": func(p, _ string) error { return os.Mkdir(p, 0o755) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, other := filepath.Join(dir, "berm.sock"), filepath.Join(t.TempDir(), "other")
+			if err := os.WriteFile(other, []byte("not berm's"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := put(path, other); err != nil {
+				t.Fatal(err)
+			}
+			s := &server{}
+			if err := s.listen(path, roleClient); err != nil {
+				t.Fatalf("berm did not start: %v", err)
+			}
+			defer s.close()
+			if fi, err := os.Lstat(path); err != nil || fi.Mode() != os.ModeSocket|0o600 {
+				t.Errorf("at the path: %v (%v), want a socket with 0600", fi, err)
+			}
+			c, err := net.Dial("unix", path)
+			if err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			c.Close()
+			fi, err := os.Stat(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if b, _ := os.ReadFile(other); fi.Mode() != 0o644 || string(b) != "not berm's" {
+				t.Errorf("the other file is now %v %q", fi.Mode(), b)
+			}
+		})
+	}
+}
+
+// TestSocketRefusesAFolderItCantUse pins that berm does not start where it can't
+// make its socket, says which socket, where and what to do, and deletes nothing.
+func TestSocketRefusesAFolderItCantUse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "berm.sock")
+	kept := filepath.Join(path, "kept")
+	if err := os.MkdirAll(kept, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{}
+	err := s.listen(path, roleClient)
+	if err == nil {
+		s.close()
+		t.Fatal("berm started")
+	}
+	for _, want := range []string{"client socket at " + path, "A folder with something in it is in the socket's place", "Remove it and start berm again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Errorf("berm deleted what it does not own: %v", err)
+	}
 }
