@@ -141,3 +141,29 @@ func TestIsHex64(t *testing.T) {
 		t.Fatalf("empty must not be 64-hex")
 	}
 }
+
+// TestParseOwnContainerID reads the container's own id from what Docker and Podman
+// mount into it, and none from the ids that are in the same file for other reasons.
+func TestParseOwnContainerID(t *testing.T) {
+	const (
+		root    = "700 600 0:61 / / ro,relatime master:200 - overlay overlay rw,lowerdir=/var/lib/docker/overlay2/" + idB + "/diff\n"
+		volume  = "710 700 8:1 /var/lib/docker/containers/" + idB + " /backup rw - ext4 /dev/sda1 rw\n"
+		docker  = "720 700 8:1 /var/lib/docker/containers/" + idA + "/hostname /etc/hostname ro,relatime - ext4 /dev/sda1 rw\n"
+		podman  = "730 700 0:25 /containers/storage/overlay-containers/" + idA + "/userdata/.containerenv /run/.containerenv rw - tmpfs tmpfs rw\n"
+		sharedN = "740 700 0:25 /containers/storage/overlay-containers/" + idB + "/userdata/hostname /etc/hostname rw - tmpfs tmpfs rw\n"
+	)
+	for name, tc := range map[string]struct{ content, want string }{
+		"docker":                                {root + volume + docker, idA},
+		"podman":                                {root + podman, idA},
+		"podman on another container's network": {root + sharedN + podman, idA},
+		"no container":                          {"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n", ""},
+		"a hostname file that is not Docker's":  {"720 700 8:1 /srv/hostname /etc/hostname ro - ext4 /dev/sda1 rw\n", ""},
+		"a short line":                          {"720 700\n", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := parseOwnContainerID(tc.content); got != tc.want {
+				t.Errorf("id = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

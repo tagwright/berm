@@ -141,7 +141,10 @@ each time it starts, and an app that holds the old one can't reach it.
 
 Compose files from before 00.01.00b5 had this mount writable. They keep working. Add
 `:ro` to that line in each app and run `docker compose up -d`, which recreates those
-apps.
+apps. Until then berm's log says once which containers still have the folder writable,
+and `berm healthz` adds a line for each that starts with `berm: note:`. It stays
+healthy. berm does not name a container that has a wider folder of the host, such as
+all of Docker's volumes, or one that has only the socket itself.
 
 Delivered secrets land on the app's own `/run/berm` tmpfs. A client-mode container
 whose fetch never completes within `BERM_CLIENT_TIMEOUT` (default 30s) surfaces a
@@ -380,7 +383,9 @@ secret, or in volume mode once berm has tried to fill a volume.
 One `berm.yml` can serve several hosts that each hold only their own key. So a key
 whose sources no container on this host uses, running or stopped, is no fault while
 berm has another that works. `healthz` then stays healthy and adds a line that
-starts with `berm: note:`. A key that no source uses is not checked at all.
+starts with `berm: note:`. A key that no source uses is not checked at all. The other
+note is about a container that can write in the folder with berm's socket, see
+[Client mode](#client-mode-docker-primary).
 
 **Failed deliveries and where they alert.** A volume delivery that fails (a
 decrypt error, a missing key or source, a refused target) is alerted and logged

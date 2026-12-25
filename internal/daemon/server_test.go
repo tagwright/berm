@@ -449,3 +449,70 @@ func TestSocketRefusesAFolderItCantUse(t *testing.T) {
 		t.Errorf("berm deleted what it does not own: %v", err)
 	}
 }
+
+// socketMounts is a listing with berm, whose socket folder comes from own, and one
+// other container with the mount m.
+func socketMounts(own, m runtime.Mount) []runtime.Container {
+	return []runtime.Container{
+		{ID: "cid-berm", Name: "/proj-berm-1", Mounts: []runtime.Mount{
+			{Type: runtime.MountBind, Source: "/srv/age", Destination: "/run/berm/age", ReadOnly: true}, own,
+		}},
+		{ID: "cid-app", Name: "/proj-app-1", Mounts: []runtime.Mount{
+			{Type: runtime.MountTmpfs, Destination: "/run/berm"}, m,
+		}},
+	}
+}
+
+// TestSocketNotesNameWhoCanWrite pins which containers berm names for a writable
+// mount of its socket's folder. Every listing has berm's own writable mount in it,
+// which is never named.
+func TestSocketNotesNameWhoCanWrite(t *testing.T) {
+	const at = "/run/berm-sock"
+	vol := func(name, dest string, ro bool) runtime.Mount {
+		return runtime.Mount{Type: runtime.MountVolume, Name: name, Source: "/var/lib/docker/volumes/" + name + "/_data", Destination: dest, ReadOnly: ro}
+	}
+	bind := func(src, dest string, ro bool) runtime.Mount {
+		return runtime.Mount{Type: runtime.MountBind, Source: src, Destination: dest, ReadOnly: ro}
+	}
+	for _, tc := range []struct {
+		name     string
+		own, app runtime.Mount
+		named    bool
+	}{
+		{"the volume, writable", vol("p_sock", at, false), vol("p_sock", at, false), true},
+		{"the volume, writable, elsewhere in the app", vol("p_sock", at, false), vol("p_sock", "/sockets", false), true},
+		{"the volume, read-only", vol("p_sock", at, false), vol("p_sock", at, true), false},
+		{"another volume at the same path", vol("p_sock", at, false), vol("q_sock", at, false), false},
+		{"the volume by its folder on the host", vol("p_sock", at, false), bind("/var/lib/docker/volumes/p_sock/_data", at, false), true},
+		{"every volume of the host", vol("p_sock", at, false), bind("/var/lib/docker/volumes", "/backup", false), false},
+		{"a host folder, writable", bind("/run/berm", at, false), bind("/run/berm", at, false), true},
+		{"a host folder, read-only", bind("/run/berm", at, false), bind("/run/berm", at, true), false},
+		{"a host folder with a longer name", bind("/run/berm", at, false), bind("/run/berm-other", at, false), false},
+		{"the socket alone", bind("/run/berm", at, false), bind("/run/berm/berm.sock", at+"/berm.sock", false), false},
+		{"berm's wider folder, the app's own part of it", bind("/run", "/run", false), bind("/run/berm-sock", at, false), true},
+		{"berm's wider folder, another part of it", bind("/run", "/run", false), bind("/run/app", "/run/app", false), false},
+		{"berm's wider folder, all of it", bind("/run", "/run", false), bind("/run", "/hostrun", false), true},
+		{"a socket folder that berm shares with nobody", bind("/srv/x", "/srv/x", false), bind("/run/berm-sock", at, false), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Daemon{sockPath: at + "/berm.sock", ownID: "cid-berm"}
+			got := d.socketNotes(socketMounts(tc.own, tc.app))
+			if !tc.named {
+				if len(got) != 0 {
+					t.Errorf("notes = %q, want none", got)
+				}
+				return
+			}
+			if len(got) != 1 || !strings.HasPrefix(got[0], Note) || !strings.Contains(got[0], `the container "proj-app-1" can write`) ||
+				!strings.Contains(got[0], tc.app.Destination) || !strings.Contains(got[0], "Add :ro to that mount") {
+				t.Errorf("notes = %q, want one that names proj-app-1, its mount and :ro", got)
+			}
+		})
+	}
+	t.Run("berm on the host itself", func(t *testing.T) {
+		d := &Daemon{sockPath: at + "/berm.sock"}
+		if got := d.socketNotes(socketMounts(bind("/other", "/other", false), bind(at, "/s", false))); len(got) != 1 {
+			t.Errorf("notes = %q, want one", got)
+		}
+	})
+}

@@ -111,7 +111,7 @@ func (d *Daemon) runReconcile(ctx context.Context) {
 // is published, so healthz can say it once the beat is stale.
 func (d *Daemon) reconcilePass(ctx context.Context) {
 	err := d.reconcileVolumes(ctx)
-	d.checkKeys()
+	d.checkSetup()
 	if err != nil {
 		d.writeReport(runtimeErrorFile, []string{strings.Join(strings.Fields(err.Error()), " ")})
 		return
@@ -217,6 +217,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 	}
 	d.populating.retain(live)
 	d.inUse = inUse
+	d.sockNotes = d.socketNotes(containers)
 	return nil
 }
 

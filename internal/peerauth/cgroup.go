@@ -115,6 +115,40 @@ func parseCgroupContainerID(content string) (string, error) {
 	return found, nil
 }
 
+// OwnContainerID returns the id of the container this process runs in, or "" when it
+// runs in none. The cgroup does not tell, since in a cgroup namespace of its own a
+// process reads "/" there.
+func OwnContainerID() string {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return ""
+	}
+	return parseOwnContainerID(string(data))
+}
+
+// parseOwnContainerID finds a container's id in the contents of its own
+// /proc/self/mountinfo. Podman and Docker each mount a small file into every
+// container, from a folder of the host that has the container's id for its name.
+// Podman's own file comes first, because /etc/hostname is another container's when
+// the two share a network.
+func parseOwnContainerID(mountinfo string) string {
+	for _, file := range []string{"/run/.containerenv", "/etc/hostname"} {
+		for line := range strings.Lines(mountinfo) {
+			// id, parent, device, the path on the host's file system, the path here.
+			f := strings.Fields(line)
+			if len(f) < 5 || f[4] != file {
+				continue
+			}
+			for _, seg := range strings.Split(f[3], "/") {
+				if isHex64(seg) {
+					return seg
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // containerID reads /proc/<pid>/cgroup under the authenticator's proc root and
 // extracts the caller's container id.
 func (a *Authenticator) containerID(pid uint32) (string, error) {

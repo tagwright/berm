@@ -97,7 +97,8 @@ not on a disk. Four things have to be true for that:
   own there. berm would still give it no secret of another app, but it could hand the
   other apps files and variables of its choice when they start, which is enough to take
   them over. With `:ro` it can't, unless it is `privileged` or has `SYS_ADMIN` and
-  mounts the folder anew.
+  mounts the folder anew. `berm healthz` names the containers that have it writable,
+  within the limits [OPERATIONS.md](OPERATIONS.md#client-mode-docker-primary) gives.
 - Only you can create containers. berm reads a container's labels from the runtime, so
   whoever can reach the runtime's socket can start one with any labels, and gets those
   secrets.

@@ -32,7 +32,8 @@ import (
 const DefaultHeartbeatPath = "/dev/shm/berm-health/heartbeat"
 
 // keyErrorsFile and runtimeErrorFile sit beside the heartbeat, one plain line
-// per fault of berm itself, as the last reconcile pass found it. A container's
+// per fault of berm itself, as the last reconcile pass found it, and in the first
+// one the notes too. A container's
 // own failure goes in deliveryErrorsFile instead.
 const (
 	keyErrorsFile    = "key-errors"
@@ -144,8 +145,8 @@ func readReport(heartbeatPath, name string) ([]string, error) {
 	return out, nil
 }
 
-// ReadKeyErrors returns what is wrong with berm's own age keys, one line each. A
-// line that starts with KeyNote is no fault.
+// ReadKeyErrors returns what is wrong with berm's own age keys, one line each, and
+// the notes, which start with Note and are no fault.
 func ReadKeyErrors(heartbeatPath string) ([]string, error) {
 	return readReport(heartbeatPath, keyErrorsFile)
 }
@@ -156,17 +157,18 @@ func ReadRuntimeError(heartbeatPath string) ([]string, error) {
 	return readReport(heartbeatPath, runtimeErrorFile)
 }
 
-// KeyNote starts a line of the key report that is no fault: a key berm lacks and
-// no container on this host needs.
-const KeyNote = "note: "
+// Note starts a line of the key report that is no fault: a key berm lacks and no
+// container on this host needs, or a container that can write in the folder with
+// berm's socket.
+const Note = "note: "
 
-// checkKeys looks at the age keys the sources use, publishes what is wrong with
-// them and logs it once. It runs every pass and in every delivery mode, since a
+// checkSetup looks at the age keys the sources use, publishes what is wrong with
+// them and logs it once, along with the notes on berm's socket. It runs every pass and in every delivery mode, since a
 // client- or hook-mode app asks for its secret only when it starts, and berm
 // without its key would read healthy until then.
-func (d *Daemon) checkKeys() {
-	lines := keyErrors(d.berm, d.inUse)
-	fault := func(l string) bool { return !strings.HasPrefix(l, KeyNote) }
+func (d *Daemon) checkSetup() {
+	lines := append(keyErrors(d.berm, d.inUse), d.sockNotes...)
+	fault := func(l string) bool { return !strings.HasPrefix(l, Note) }
 	for _, l := range lines {
 		if slices.Contains(d.keyErrs, l) {
 			continue
@@ -189,7 +191,7 @@ func (d *Daemon) checkKeys() {
 //
 // A key is a fault when a container on this host, running or not, uses one of its
 // sources, or when berm has no working key at all, as on a new server whose apps
-// are not created yet. Otherwise it is a KeyNote: one berm.yml may serve several
+// are not created yet. Otherwise it is a Note: one berm.yml may serve several
 // hosts that each hold only their own key, and berm there does all its work.
 func keyErrors(cfg *config.Config, inUse map[string]bool) []string {
 	faults, notes := map[string]bool{}, map[string]string{}
@@ -202,7 +204,7 @@ func keyErrors(cfg *config.Config, inUse map[string]bool) []string {
 		}
 		name, _, _ := keyFile(cfg, source)
 		faults[l] = faults[l] || inUse[source]
-		notes[l] = fmt.Sprintf("%sthe age key %q is missing or can't be read, and no container here needs it", KeyNote, name)
+		notes[l] = fmt.Sprintf("%sthe age key %q is missing or can't be read, and no container here needs it", Note, name)
 	}
 	var out []string
 	for l, used := range faults {

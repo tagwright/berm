@@ -11,10 +11,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/tagwright/core/runtime"
 	"golang.org/x/sys/unix"
 
 	"github.com/tagwright/berm/internal/delivery"
@@ -153,6 +156,64 @@ func socketAdvice(err error) string {
 		return ". Something else was put there while berm started. Find out what writes in that folder, then start berm again"
 	}
 	return ""
+}
+
+// socketNotes names every container that can change the folder of the client
+// socket, one sorted Note each. An app only has to connect to the socket, which
+// works over a read-only mount, and compose files up to 00.01.00b4 mounted the
+// folder writable. A writable mount counts when it is the volume or the host folder
+// that berm has its socket in. A container with a wider folder of the host, such as
+// all volumes, is not named, nor is one that has only the socket itself.
+//
+// It works from the listing alone: an inspect of a container that waits for its
+// hook would hang.
+func (d *Daemon) socketNotes(containers []runtime.Container) []string {
+	dir, err := filepath.Abs(filepath.Dir(d.sockPath))
+	if err != nil {
+		return nil
+	}
+	own := runtime.Mount{Source: dir, Destination: dir} // berm runs on the host itself
+	if d.ownID != "" {
+		own = runtime.Mount{}
+		for _, c := range containers {
+			if c.ID != d.ownID {
+				continue
+			}
+			for _, m := range c.Mounts {
+				if within(dir, m.Destination) && len(m.Destination) > len(own.Destination) {
+					own = m
+				}
+			}
+		}
+	}
+	rel, err := filepath.Rel(own.Destination, dir)
+	if err != nil {
+		return nil // no mount of berm's own holds the folder, so no container shares it
+	}
+	var out []string
+	for _, c := range containers {
+		if c.ID == d.ownID {
+			continue
+		}
+		for _, m := range c.Mounts {
+			sameVolume := m.Name != "" && m.Name == own.Name
+			sameFolder := m.Source != "" && own.Source != "" &&
+				within(m.Source, own.Source) && within(filepath.Join(own.Source, rel), m.Source)
+			if m.ReadOnly || !(sameVolume || sameFolder) {
+				continue
+			}
+			out = append(out, fmt.Sprintf("%sthe container %q can write in the folder with berm's socket, at %q, and only has to connect. Add :ro to that mount and recreate the container",
+				Note, strings.TrimPrefix(c.Name, "/"), m.Destination))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// within reports whether the absolute path is dir or inside it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
 // serve runs one accept loop per bound socket until ctx is cancelled or the

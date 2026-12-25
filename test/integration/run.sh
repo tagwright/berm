@@ -806,9 +806,24 @@ YML
   assert_healthz "health $MODE: key moved away" 1 "berm: unhealthy: berm's key is missing: /run/berm/age/default.key" docker exec "$C" berm healthz
   mv "$DIR/default.key.away" "$DIR/secrets/age/default.key"
   assert_healthz "health $MODE: key put back" 0 "berm: healthy" docker exec "$C" berm healthz
+  if [ "$MODE" = client ]; then older_client_file "$@"; fi
 
   docker compose "$@" down -v --timeout 20 >/dev/null 2>&1 || true
   rm -rf "$DIR"
+}
+
+# older_client_file goes on from the shipped client file with the mount it had before,
+# writable for the app. It uses the names shipped_health set.
+older_client_file() { # the arguments of docker compose
+  assert_absent "health client: no note with the shipped file" "$(docker exec "$C" berm healthz 2>&1)" "berm: note:"
+  sed -i 's#berm-sock:/run/berm-sock:ro#berm-sock:/run/berm-sock#' "$DIR/docker-compose.yml"
+  timeout 75 docker compose "$@" up -d >/dev/null 2>"$DIR/up.err"
+  assert_rc "health client, an older file: 'compose up -d' came up" "0" "$?"
+  assert_healthz "health client, an older file: healthy, with a note" 0 "berm: note: the container \"$APP\" can write in the folder with berm's socket" docker exec "$C" berm healthz
+  assert_eq "health client, an older file: one note, so none for berm itself" 1 "$(docker exec "$C" berm healthz 2>&1 | grep -c "berm: note:")"
+  assert_eq "health client, an older file: and the app has its secret" "$(sha_of "$V_SHIPPED")" "$(docker exec "$APP" probe sha256 /run/berm/pgpass 2>/dev/null)"
+  sleep 5 # two passes more
+  assert_eq "health client, an older file: the log says it once" 1 "$(docker logs "$C" 2>&1 | grep -c "can write in the folder with berm's socket")"
 }
 
 # assert_healthz polls a healthz command until it exits as expected and says the

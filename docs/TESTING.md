@@ -151,6 +151,9 @@ Client mode (the Docker primary):
 - A binary whole-payload delivery is byte-exact on tmpfs.
 - Every app has the folder with berm's socket mounted read-only. It gets its secrets
   and can't write in the folder.
+- With the shipped file as it was before, writable for the app, the app is served,
+  `berm healthz` exits 0 with a note that names that container and not berm's own, and
+  the log says it once.
 - berm does not start, and says why, when its own mount of the folder is read-only or
   when a folder with something in it is where the socket goes. It starts when a link is
   there.
@@ -261,6 +264,8 @@ Hook mode (the Podman primary), end to end:
 
 Podman runtime for the other modes:
 
+- An app that has the folder with berm's socket writable is named in a note of
+  `berm healthz`, which exits 0. One that has it read-only is served and not named.
 - Client mode works under Podman: the daemon selects the Podman runtime
   (`BERM_RUNTIME=podman`), peer-authenticates the caller through the libpod
   cgroup topology (`0::/libpod_parent/libpod-<id>`, exercising peerauth's cgroup

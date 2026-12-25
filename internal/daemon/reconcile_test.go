@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -446,6 +447,41 @@ func TestReconcileChangedSourceIsNotRewritten(t *testing.T) {
 	if len(drift) != 1 || drift[0].Container != "cid-webapp" || drift[0].Source != "webapp" ||
 		drift[0].InjectedHash != "hash-1" || drift[0].CurrentHash != "hash-2" {
 		t.Errorf("stale drift = %+v, want one entry for cid-webapp/webapp hash-1 -> hash-2", drift)
+	}
+}
+
+// TestWritableSocketMountIsANote pins that an app with a writable mount of the
+// folder with berm's socket is named once in the log and on every pass in the
+// report `berm healthz` reads, as a note and no fault, until the mount is read-only.
+func TestWritableSocketMountIsANote(t *testing.T) {
+	f := newServeFixture(t)
+	f.d.ownID, f.d.sockPath = "cid-berm", "/run/berm-sock/berm.sock"
+	m := runtime.Mount{Type: runtime.MountVolume, Name: "p_sock", Source: "/v/p_sock/_data", Destination: "/run/berm-sock"}
+	f.rt.Containers = append(f.rt.Containers, socketMounts(m, m)...)
+
+	notes := func() []string {
+		t.Helper()
+		if errs := f.pass(t); len(errs) != 0 {
+			t.Fatalf("standing errors = %q, want none", errs)
+		}
+		lines, err := ReadKeyErrors(f.hbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(lines, func(l string) bool { return !strings.Contains(l, "berm's socket") })
+	}
+	for range 3 {
+		if got := notes(); len(got) != 1 || !strings.HasPrefix(got[0], Note) || !strings.Contains(got[0], "proj-app-1") {
+			t.Fatalf("report = %q, want one note that names proj-app-1", got)
+		}
+	}
+	if n := strings.Count(f.logs.String(), "can write in the folder"); n != 1 {
+		t.Errorf("the log says it %d times in three passes, want once", n)
+	}
+	app := &f.rt.Containers[len(f.rt.Containers)-1]
+	app.Mounts[len(app.Mounts)-1].ReadOnly = true
+	if got := notes(); len(got) != 0 {
+		t.Errorf("with a read-only mount the report still has %q", got)
 	}
 }
 

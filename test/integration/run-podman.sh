@@ -540,6 +540,25 @@ phase_client_wrong_key() {
 }
 
 # ==========================================================================
+# PHASE 7b: an app with the folder of berm's socket writable, as files from before
+# had it. It is served, and healthz names it in a note.
+# ==========================================================================
+phase_writable_socket() {
+  log "HEALTH: an app that can write in the folder with berm's socket"
+  local NAME=berm-itest-writable
+  assert_absent "writable socket folder: no note while every app has it read-only" "$(ph exec "$DAEMON" berm healthz 2>&1)" "berm: note:"
+  ph run -d --name "$NAME" -v /run/berm:/run/berm-sock --tmpfs /run/berm \
+    -e BERM_SOCK=/run/berm-sock/berm.sock \
+    --label berm.enable=true --label berm.name=svca --label berm.delivery=client \
+    --label berm.file.a.from=SECRET_A \
+    "$APPIMG" berm-client exec -- probe hold >/dev/null 2>&1
+  assert_healthz "writable socket folder: healthy, with a note" 0 "berm: note: the container \"$NAME\" can write in the folder with berm's socket" ph exec "$DAEMON" berm healthz
+  assert_eq "writable socket folder: one note, so none for berm itself" 1 "$(ph exec "$DAEMON" berm healthz 2>&1 | grep -c "berm: note:")"
+  assert_eq "writable socket folder: the app has its secret" "$(sha_of "$V_SECRET_A")" "$(ph exec "$NAME" probe sha256 /run/berm/a 2>/dev/null)"
+  ph rm -f -t 0 "$NAME" >/dev/null 2>&1 || true
+}
+
+# ==========================================================================
 # PHASE 8: Rootless-Podman hook probe (best-effort, documented honestly)
 # ==========================================================================
 phase_rootless() {
@@ -692,6 +711,7 @@ main() {
     phase_compose_identity
     phase_image_link
     phase_client_wrong_key
+    phase_writable_socket
     phase_rootless
     phase_shipped
   done

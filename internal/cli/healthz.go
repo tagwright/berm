@@ -61,7 +61,7 @@ func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) 
 	}
 	var notes []string
 	keys = slices.DeleteFunc(keys, func(l string) bool {
-		note := strings.HasPrefix(l, daemon.KeyNote)
+		note := strings.HasPrefix(l, daemon.Note)
 		if note {
 			notes = append(notes, l)
 		}

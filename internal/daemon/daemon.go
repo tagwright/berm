@@ -30,7 +30,6 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -185,7 +184,9 @@ type Daemon struct {
 	volRoot        string
 	reconcileEvery time.Duration
 	heartbeatPath  string
+	ownID          string          // the container berm runs in, "" on the host itself
 	keyErrs        []string        // the last pass's key report, the reconcile's own
+	sockNotes      []string        // who can write in the client socket's folder, as of the last good listing, the reconcile's own
 	inUse          map[string]bool // the sources a listed container uses, as of the last good listing, the reconcile's own
 	log            *slog.Logger
 	now            func() time.Time
@@ -326,6 +327,7 @@ func Run(ctx context.Context, cfg Config) error {
 // scheduler, then blocks until ctx is cancelled, at which point it shuts every
 // piece down cleanly and returns. It is the loop driver behind the Run seam.
 func (d *Daemon) run(ctx context.Context) error {
+	d.ownID = peerauth.OwnContainerID()
 	if err := d.server.listen(d.sockPath, roleClient); err != nil {
 		return err
 	}
@@ -387,8 +389,7 @@ func checkHookSocketApart(clientSock, hookSock string) error {
 	if hook == client {
 		return fmt.Errorf("daemon: the hook socket %s is the client socket; give it its own host-only path", hookSock)
 	}
-	rel, err := filepath.Rel(filepath.Dir(client), hook)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+	if within(hook, filepath.Dir(client)) {
 		return fmt.Errorf("daemon: the hook socket %s is inside the client socket's directory %s, which apps share; give it its own host-only directory",
 			hookSock, filepath.Dir(client))
 	}
