@@ -199,8 +199,8 @@ full label grammar, the SOPS/age backend, the peer authenticator, the CLI
 the security contract all work end to end. `berm healthz` is the daemon's
 container healthcheck: it exits nonzero, and says why, when berm's key is
 missing, when the reconcile loop has stalled or can't reach the runtime, and while
-any volume delivery error stands, so a fault shows in the health signal and not
-only in the daemon log. What is honestly not proven yet:
+a delivery that berm could not make stands, so such a fault shows in the health
+signal and not only in the daemon log. What is honestly not proven yet:
 
 - Rootless Podman end to end. The rootful hook path is fully proven live. The
   fully-rootless daemon-plus-hook chain is not yet stood up. See

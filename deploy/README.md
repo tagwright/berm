@@ -31,10 +31,10 @@ binary's `berm version`.
   under `BERM_SOURCES_ROOT` are age-encrypted and mounted read-only.
 
 - **`berm healthz` as the healthcheck.** It is unhealthy, and says why, when berm's
-  key is missing, when berm can't see the containers, or when a container didn't
-  get its secrets. A key that is there but wrong shows once a container has asked
-  for a secret. What each line means is in
-  [docs/OPERATIONS.md](../docs/OPERATIONS.md).
+  key is missing, when berm can't see the containers, or when it could not serve a
+  container that asked or fill its volume. A key that is there but wrong shows once a
+  container has asked for a secret. What each line means, and what it can't see, is
+  in [docs/OPERATIONS.md](../docs/OPERATIONS.md).
 
 ## Provisioning the age key with SOPS at deploy time
 

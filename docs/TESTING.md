@@ -224,8 +224,7 @@ bash test/integration/run-podman.sh
 
 It runs on two Podman images, 5.8.4 with crun 1.28 and 6.2.1 with crun 1.32, since
 crun changed the pid it hands a `createContainer` hook in 1.31. Set `PODMAN_IMAGES`
-to run it on others. Verified live on both, cgroup v2. Most recent run: 43
-assertions on each, all passing.
+to run it on others. Verified live on both, cgroup v2, every assertion passing.
 
 ### Coverage: PROVEN (live, against a real Podman socket and crun-created containers)
 

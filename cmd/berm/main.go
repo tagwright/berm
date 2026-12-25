@@ -83,8 +83,8 @@ func newHealthzCmd() *cobra.Command {
 		Use:   "healthz",
 		Short: "Health check: exit 1 and say why when berm or a delivery is failing",
 		Long: "Read the daemon's reconcile heartbeat and exit 0 when it is fresh, " +
-			"nonzero when it is stale or missing, when berm's key is missing, or when a " +
-			"container did not get its secrets. It says which. It is the container " +
+			"nonzero when it is stale or missing, when berm's key is missing, or when " +
+			"berm could not give a container its secrets. It says which. It is the container " +
 			"healthcheck for the distroless daemon image (which has no shell), and it " +
 			"detects a hung-but-running daemon that a bare process check would call " +
 			"healthy. It reads the daemon's own small report files only: no socket, no " +

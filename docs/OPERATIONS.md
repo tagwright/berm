@@ -363,8 +363,22 @@ reconcile tick. In client and hook mode the container asks, so a request that
 fails is alerted each time and berm has nothing to retry. It stands until the
 container's next good request. A request that berm refuses (a source the service may
 not read, a bad label) is no failed delivery and adds nothing here. When the
-container's labels hold such an error, berm finds it in the listing and lists it. The
-daemon's alerts go to its own log, not to a paging channel, so on its own a
+container's labels hold such an error, berm finds it in the listing and lists it.
+
+`healthz` knows berm's own half only. A container can be without its secrets while
+`healthz` is healthy, for example when:
+
+- the hook or `berm-client` got the secret and could not write it, because there is no
+  tmpfs at the path or, for the hook, the kernel is too old. Podman prints the hook's
+  error and the container does not start. The client's error is in the container's
+  own log.
+- a client-mode container never runs `berm-client`. berm's log says
+  `client fetch timeout`.
+- berm can't tell which container is asking, as when `pid: host` is missing in client
+  mode. Its log says `peer authentication failed`.
+- berm was restarted after a request failed. It forgets that request.
+
+The daemon's alerts go to its own log, not to a paging channel, so on its own a
 failed delivery would leave the daemon looking healthy. To make it visible, the
 daemon publishes each standing failure (container, service and failure class,
 never a value) beside the heartbeat, and `berm healthz` exits nonzero and lists

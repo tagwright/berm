@@ -38,7 +38,7 @@ services:
       BERM_DEFAULT_DELIVERY: hook
       BERM_RUNTIME: podman
     # Unhealthy when berm's key is missing, when berm can't see the containers, or
-    # when a container asked for its secrets and didn't get them. This says which:
+    # when it could not serve a container that asked. This says which:
     #   podman-compose exec berm berm healthz
     healthcheck:
       test: ["CMD", "berm", "healthz"]
