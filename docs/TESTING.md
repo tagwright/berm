@@ -14,6 +14,7 @@ is unproven, honestly.
 | Volume mode + turnkey compose convergence on Docker | proven live | Docker harness |
 | Hook mode end to end (createContainer, own mount ns, before PID 1) on Podman | proven live | nested-Podman harness |
 | A link in the image cannot send a secret to the host | proven live, and L1 with a swap under way | nested-Podman harness, `internal/hook/hook_test.go` |
+| A link in an app's volume cannot send its secret into another app's | proven live, and L1 with a swap under way | Docker harness, `internal/delivery/volume_test.go` |
 | Client and volume modes on Podman | proven live | nested-Podman harness |
 | Peer-auth isolation, adversarial, both runtimes | proven live | both harnesses |
 | No-store / no-log / no-plaintext-on-disk, age key never in an app | proven live | both harnesses |
@@ -127,15 +128,16 @@ with a leak check over containers, volumes, and networks. There is no host Go
 toolchain requirement: all Go builds run in `golang:1.26`.
 
 Run it (needs a live Docker socket, host `sops`, and one-time network egress to
-pull base images and build a static `age-keygen`):
+pull base images and build a static `age-keygen`). The berm it starts sees every
+container on that Docker, and a berm that is there already sees the harness's, so use
+a Docker without other berm containers:
 
 ```
 bash test/integration/run.sh
 ```
 
 It prints a PASS/FAIL line per assertion and a final tally, exiting nonzero if
-any assertion failed or any `berm-itest-*` object leaked. The most recent full
-run was 61 assertions, all passing, no leaks.
+any assertion failed. The most recent full run passed every one, with no leaks.
 
 ### Coverage: PROVEN (live, against real containers)
 
@@ -156,6 +158,11 @@ Volume mode:
 - The shipped turnkey volume compose CONVERGES (regression for the deadlock
   bug below): `docker compose up -d` returns, the manifest waiter exits 0, and
   the gated app starts and reads its secret.
+
+- An app that turns a folder in its volume into a link gets nothing written through
+  it. Tried with a link to another app's volume, and with one to a container without
+  berm by way of `/proc/PID/root`. `berm healthz` names the app, and with the link
+  gone it is served again.
 
 Health:
 

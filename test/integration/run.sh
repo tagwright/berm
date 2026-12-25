@@ -34,6 +34,8 @@ DAEMON="berm-itest-daemon"
 SOCK_VOL="berm-itest-sock"
 STATE_VOL="berm-itest-state"
 TMPFS_VOL="berm-itest-vol"
+LINK_VOL="berm-itest-linkvol"     # the volume of an app that plants a link
+OTHER_VOL="berm-itest-othervol"   # the volume the link leads to
 GOCACHE_VOL="berm-itest-gocache"
 SOCK_IN_APP="/run/berm-sock/berm.sock"
 
@@ -89,7 +91,7 @@ cleanup() {
   for c in $(docker ps -aq --filter "name=berm-itest-" 2>/dev/null); do
     docker rm -f "$c" >/dev/null 2>&1 || true
   done
-  docker volume rm -f "$SOCK_VOL" "$STATE_VOL" "$TMPFS_VOL" "$GOCACHE_VOL" >/dev/null 2>&1 || true
+  docker volume rm -f "$SOCK_VOL" "$STATE_VOL" "$TMPFS_VOL" "$LINK_VOL" "$OTHER_VOL" "$GOCACHE_VOL" >/dev/null 2>&1 || true
   docker rmi -f "$APPIMG" >/dev/null 2>&1 || true
   if [ "${RM_IMG:-0}" = "1" ]; then docker rmi -f "$IMG" >/dev/null 2>&1 || true; fi
   rm -rf "$SRC" "$KEYS" "$OUT" 2>/dev/null || true
@@ -188,7 +190,10 @@ EOF
   log "SETUP: volumes + daemon"
   docker volume create "$SOCK_VOL" >/dev/null
   docker volume create "$STATE_VOL" >/dev/null
-  docker volume create --driver local --opt type=tmpfs --opt device=tmpfs "$TMPFS_VOL" >/dev/null
+  local v
+  for v in "$TMPFS_VOL" "$LINK_VOL" "$OTHER_VOL"; do
+    docker volume create --driver local --opt type=tmpfs --opt device=tmpfs "$v" >/dev/null
+  done
 
   docker run -d --name "$DAEMON" \
     --pid host \
@@ -200,6 +205,8 @@ EOF
     -v "$SOCK_VOL":/run/berm-sock \
     -v "$STATE_VOL":/var/lib/berm \
     -v "$TMPFS_VOL":/run/berm/volumes/svcvvol \
+    -v "$LINK_VOL":/run/berm/volumes/linkvol \
+    -v "$OTHER_VOL":/run/berm/volumes/othervol \
     -e BERM_SOURCES_ROOT=/var/lib/berm/sources \
     -e BERM_DEFAULT_DELIVERY=client \
     -e BERM_CLIENT_TIMEOUT=6s \
@@ -537,6 +544,54 @@ phase_volume() {
 }
 
 # ==========================================================================
+# SECURITY SPINE: an app that turns a folder in its volume into a link gets
+# nothing written through it, neither into another app's volume nor into a
+# container that has nothing to do with berm
+# ==========================================================================
+phase_volume_link() {
+  log "SECURITY: volume mode follows no link out of the app's own volume"
+  local OTHER=berm-itest-other APP=berm-itest-link BY=berm-itest-bystander
+  reset_arrays
+  LBL=(berm.enable=true berm.name=svcv berm.delivery=volume berm.volume=othervol berm.file.tok.from=SECRET_V)
+  VOLS=("$OTHER_VOL:/run/berm"); CMD=(probe hold)
+  run_app "$OTHER" >/dev/null
+  reset_arrays
+  LBL=(berm.enable=true berm.name=svca berm.delivery=volume berm.volume=linkvol berm.file.tok.from=SECRET_A
+    berm.file.tok.path=/run/berm/sub/tok)
+  VOLS=("$LINK_VOL:/run/berm"); CMD=(probe hold)
+  run_app "$APP" >/dev/null
+  docker run -d --name "$BY" --network none --tmpfs /sec "$APPIMG" probe hold >/dev/null
+  wait_file "$OTHER" /run/berm/manifest
+  wait_file "$APP" /run/berm/manifest
+  assert_eq "volume link: a secret in a subfolder is delivered" "$(sha_of "$V_SECRET_A")" "$(dexec "$APP" probe sha256 /run/berm/sub/tok 2>/dev/null)"
+
+  local id pid what target
+  id="$(docker inspect -f '{{.Id}}' "$APP")"
+  pid="$(docker inspect -f '{{.State.Pid}}' "$BY")"
+  for what in "another app's volume" "a container without berm"; do
+    target=/run/berm/volumes/othervol
+    [ "$what" = "another app's volume" ] || target="/proc/$pid/root/sec"
+    # The app is started again with the link in place, which makes berm write anew.
+    dexec "$APP" sh -c "rm -rf /run/berm/sub /run/berm/manifest && ln -s '$target' /run/berm/sub"
+    docker restart -t 1 "$APP" >/dev/null
+    sleep 3 # past the failure of the round before
+    assert_healthz "volume link to $what: healthz names the app" 1 "container=$id service=svca class=not_found" docker exec "$DAEMON" berm healthz
+    if dexec "$APP" test -e /run/berm/manifest; then fail "volume link to $what: the app got no ready signal"; else pass "volume link to $what: the app got no ready signal"; fi
+  done
+  assert_eq "volume link: the other app still has its own secret" "$(sha_of "$V_SECRET_V")" "$(dexec "$OTHER" probe sha256 /run/berm/tok 2>/dev/null)"
+  assert_eq "volume link: nothing new in the other app's volume" "manifest tok" "$(dexec "$OTHER" ls -A /run/berm | sort | xargs)"
+  assert_eq "volume link: nothing in the container without berm" "" "$(dexec "$BY" ls -A /sec)"
+
+  dexec "$APP" rm -f /run/berm/sub
+  docker restart -t 1 "$APP" >/dev/null
+  wait_file "$APP" /run/berm/manifest
+  assert_eq "volume link: with the link gone the app is served again" "$(sha_of "$V_SECRET_A")" "$(dexec "$APP" probe sha256 /run/berm/sub/tok 2>/dev/null)"
+}
+
+# wait_file waits up to 10 s for a file in a container.
+wait_file() { local i; for i in $(seq 1 50); do docker exec "$1" test -e "$2" 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+
+# ==========================================================================
 # ROTATION: staleness ledger flags a drifted source by ciphertext hash, no value
 # ==========================================================================
 phase_staleness() {
@@ -660,7 +715,9 @@ YML
 # back, as its owner would see it.
 # ==========================================================================
 phase_shipped_health() {
-  local MODE
+  local MODE c
+  # The phases before leave containers behind that berm rightly calls unhealthy.
+  for c in $(docker ps -aq --filter "name=berm-itest-"); do docker rm -f "$c" >/dev/null; done
   for MODE in client volume; do shipped_health "$MODE"; done
 }
 
@@ -746,6 +803,7 @@ main() {
   phase_sticky_digest
   phase_client_timeout
   phase_volume
+  phase_volume_link
   phase_staleness
   phase_no_leak
   phase_volume_compose
