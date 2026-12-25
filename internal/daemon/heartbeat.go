@@ -142,7 +142,8 @@ func readReport(heartbeatPath, name string) ([]string, error) {
 	return out, nil
 }
 
-// ReadKeyErrors returns what is wrong with berm's own age keys, one line each.
+// ReadKeyErrors returns what is wrong with berm's own age keys, one line each. A
+// line that starts with KeyNote is no fault.
 func ReadKeyErrors(heartbeatPath string) ([]string, error) {
 	return readReport(heartbeatPath, keyErrorsFile)
 }
@@ -153,19 +154,29 @@ func ReadRuntimeError(heartbeatPath string) ([]string, error) {
 	return readReport(heartbeatPath, runtimeErrorFile)
 }
 
+// KeyNote starts a line of the key report that is no fault: a key berm lacks and
+// no container on this host needs.
+const KeyNote = "note: "
+
 // checkKeys looks at the age keys the sources use, publishes what is wrong with
 // them and logs it once. It runs every pass and in every delivery mode, since a
 // client- or hook-mode app asks for its secret only when it starts, and berm
 // without its key would read healthy until then.
 func (d *Daemon) checkKeys() {
-	lines := keyErrors(d.berm)
+	lines := keyErrors(d.berm, d.inUse)
+	fault := func(l string) bool { return !strings.HasPrefix(l, KeyNote) }
 	for _, l := range lines {
-		if !slices.Contains(d.keyErrs, l) {
+		if slices.Contains(d.keyErrs, l) {
+			continue
+		}
+		if fault(l) {
 			d.log.Error(l)
+		} else {
+			d.log.Info(l)
 		}
 	}
-	if len(lines) == 0 && len(d.keyErrs) > 0 {
-		d.log.Info("berm has its key again")
+	if !slices.ContainsFunc(lines, fault) && slices.ContainsFunc(d.keyErrs, fault) {
+		d.log.Info("berm has every key its containers need again")
 	}
 	d.keyErrs = lines
 	d.writeReport(keyErrorsFile, lines)
@@ -173,12 +184,30 @@ func (d *Daemon) checkKeys() {
 
 // keyErrors names every age key that a source uses and berm does not have, one
 // sorted line each. A key no source uses is left out: nothing depends on it.
-func keyErrors(cfg *config.Config) []string {
-	var out []string
-	for name := range cfg.Sources {
-		if l := keyError(cfg, name); l != "" && !slices.Contains(out, l) {
-			out = append(out, l)
+//
+// A key is a fault when a container on this host, running or not, uses one of its
+// sources, or when berm has no working key at all, as on a new server whose apps
+// are not created yet. Otherwise it is a KeyNote: one berm.yml may serve several
+// hosts that each hold only their own key, and berm there does all its work.
+func keyErrors(cfg *config.Config, inUse map[string]bool) []string {
+	faults, notes := map[string]bool{}, map[string]string{}
+	working := false
+	for source := range cfg.Sources {
+		l := keyError(cfg, source)
+		if l == "" {
+			working = true
+			continue
 		}
+		name, _, _ := keyFile(cfg, source)
+		faults[l] = faults[l] || inUse[source]
+		notes[l] = fmt.Sprintf("%sthe age key %q is missing or can't be read, and no container here needs it", KeyNote, name)
+	}
+	var out []string
+	for l, used := range faults {
+		if working && !used {
+			l = notes[l]
+		}
+		out = append(out, l)
 	}
 	sort.Strings(out)
 	return out

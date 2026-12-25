@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/tagwright/berm/internal/daemon"
@@ -48,6 +50,14 @@ func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) 
 		fmt.Fprintf(w, "berm: unhealthy: the key report beside %s is unreadable: %v\n", path, kerr)
 		return fmt.Errorf("berm healthz: unreadable key report")
 	}
+	var notes []string
+	keys = slices.DeleteFunc(keys, func(l string) bool {
+		note := strings.HasPrefix(l, daemon.KeyNote)
+		if note {
+			notes = append(notes, l)
+		}
+		return note
+	})
 	fresh, age, err := daemon.HeartbeatFresh(path, now, staleAfter)
 	if !fresh {
 		// A pass that could not list the containers leaves its reason here. A pass
@@ -89,6 +99,9 @@ func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) 
 	}
 	fmt.Fprintf(w, "berm: healthy: reconcile loop last beat %s ago (threshold %s)\n",
 		age.Round(time.Millisecond), staleAfter)
+	for _, l := range notes {
+		fmt.Fprintf(w, "berm: %s\n", l)
+	}
 	return nil
 }
 

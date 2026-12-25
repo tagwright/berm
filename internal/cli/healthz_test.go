@@ -214,7 +214,7 @@ func newHealthRig(t *testing.T, mode string, edit func(*config.Config)) *healthR
 	if edit != nil {
 		edit(cfg)
 	}
-	if len(cfg.Sources) > 0 { // no source is a berm with no app yet
+	if _, ok := cfg.Sources["webapp"]; ok { // else a berm with no app yet
 		r.rt.Containers = []runtime.Container{{
 			ID: "cid-webapp", Name: "/webapp", Service: "webapp", State: "running",
 			Labels: map[string]string{"berm.enable": "true", "berm.file.token.from": "TOKEN"},
@@ -340,6 +340,23 @@ func TestHealthzKeyFaults(t *testing.T) {
 		{"a key berm.yml does not list", func(c *config.Config) {
 			c.Sources["webapp"] = config.Source{File: "webapp.sops.env", AgeKey: "offsite"}
 		}, nil, `berm.yml gives no path for the age key "offsite", which a source uses`},
+		{"no app yet, on a new server", func(c *config.Config) {
+			c.Sources = map[string]config.Source{"other": {File: "other.sops.env"}}
+		}, replace(func(string) error { return nil }), "berm's key is missing: KEY"},
+		{"a second key that an app uses", func(c *config.Config) {
+			c.AgeKeys["offsite"] = "/nonexistent/offsite.key"
+			c.Sources["webapp"] = config.Source{File: "webapp.sops.env", AgeKey: "offsite"}
+			c.Sources["other"] = config.Source{File: "other.sops.env"}
+		}, nil, "berm's key is missing: /nonexistent/offsite.key"},
+		{"a second key that a listed container was served with, its labels silent", func(c *config.Config) {
+			c.AgeKeys["offsite"] = "/nonexistent/offsite.key"
+			c.Sources["annotated"] = config.Source{File: "annotated.sops.env", AgeKey: "offsite"}
+			ledger := filepath.Join(filepath.Dir(filepath.Dir(c.AgeKeys["default"])), "ledger.json")
+			body := `{"version":1,"containers":{"cid-webapp":{"service":"annotated","mechanism":"hook","sources":{"annotated":{"cipher_hash":"sha256:x"}}}}}`
+			if err := os.WriteFile(ledger, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, nil, "berm's key is missing: /nonexistent/offsite.key"},
 	}
 	for _, c := range bad {
 		t.Run(c.name, func(t *testing.T) {
@@ -366,6 +383,35 @@ func TestHealthzKeyFaults(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			r := newHealthRig(t, "client", edit)
 			r.until(t, name, isHealthy)
+		})
+	}
+
+	// One berm.yml for two hosts, each with its own key: berm here does all its
+	// work, so the other host's key is a remark and no alarm.
+	for name, edit := range map[string]func(*config.Config){
+		"another host's key": func(c *config.Config) {
+			c.AgeKeys["offsite"] = "/nonexistent/offsite.key"
+			c.Sources["other"] = config.Source{File: "other.sops.env", AgeKey: "offsite"}
+		},
+		"an unused source with a key berm.yml does not list": func(c *config.Config) {
+			c.Sources["other"] = config.Source{File: "other.sops.env", AgeKey: "offsite"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newHealthRig(t, "client", edit)
+			note := "berm: note: the age key \"offsite\" is missing or can't be read, and no container here needs it\n"
+			r.until(t, name, func(out string, err error) bool { return isHealthy(out, err) && strings.HasSuffix(out, note) })
+			// Never an alarm on the way there, and the words that send people to the
+			// recovery steps never appear.
+			for range 5 {
+				time.Sleep(20 * time.Millisecond)
+				if out, err := r.healthz(); err != nil || strings.Contains(out, "berm's key is missing") {
+					t.Errorf("healthz = %q (err %v), want healthy", out, err)
+				}
+			}
+			if n := strings.Count(r.logs.String(), "no container here needs it"); n != 1 {
+				t.Errorf("the log has the note %d times, want once", n)
+			}
 		})
 	}
 }

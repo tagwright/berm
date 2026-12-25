@@ -110,8 +110,9 @@ func (d *Daemon) runReconcile(ctx context.Context) {
 // the daemon unhealthy though its PID lives on. The reason for a failed listing
 // is published, so healthz can say it once the beat is stale.
 func (d *Daemon) reconcilePass(ctx context.Context) {
+	err := d.reconcileVolumes(ctx)
 	d.checkKeys()
-	if err := d.reconcileVolumes(ctx); err != nil {
+	if err != nil {
 		d.writeReport(runtimeErrorFile, []string{strings.Join(strings.Fields(err.Error()), " ")})
 		return
 	}
@@ -139,8 +140,16 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 	}
 	live := make(map[string]struct{}, len(containers))
 	standing := map[string]deliveryFailure{}
+	inUse := map[string]bool{}
 	for _, c := range containers {
 		live[c.ID] = struct{}{}
+		// A hook-mode container may carry its config in annotations only, which the
+		// listing does not show. What it was given before is in the ledger.
+		if rec, ok := d.ledger.Record(c.ID); ok {
+			for name := range rec.Sources {
+				inUse[name] = true
+			}
+		}
 		svc, err := peerauth.ServiceName(c)
 		if err != nil {
 			standing[c.ID] = deliveryFailure{service: containerLabelName(c), class: label.ClassCrossPrefixConflict.String()}
@@ -160,8 +169,20 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 			standing[c.ID] = deliveryFailure{service: svc, class: errorClass(rerr)}
 			continue
 		}
-		if plan == nil || plan.Mechanism != delivery.MechVolume {
-			continue // not berm-enabled, or not volume mode
+		if plan == nil {
+			continue // not berm-enabled
+		}
+		for _, f := range plan.Files {
+			inUse[f.Source] = true
+		}
+		for _, r := range plan.Renders {
+			inUse[r.Source] = true
+		}
+		for _, e := range plan.Env {
+			inUse[e.Source] = true
+		}
+		if plan.Mechanism != delivery.MechVolume {
+			continue
 		}
 		volName, verr := volumeName(c, plan.Service)
 		if verr != nil {
@@ -195,6 +216,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 		d.log.Warn("standing label or source error", "container", id.id, "service", id.service, "class", id.class)
 	}
 	d.populating.retain(live)
+	d.inUse = inUse
 	return nil
 }
 

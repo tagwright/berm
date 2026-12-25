@@ -184,7 +184,8 @@ type Daemon struct {
 	volRoot        string
 	reconcileEvery time.Duration
 	heartbeatPath  string
-	keyErrs        []string // the last pass's key faults, the reconcile's own
+	keyErrs        []string        // the last pass's key report, the reconcile's own
+	inUse          map[string]bool // the sources a listed container uses, as of the last good listing, the reconcile's own
 	log            *slog.Logger
 	now            func() time.Time
 

@@ -321,7 +321,7 @@ what `healthz` is for. What it can say, each line starting with
 
 | It says | What it means |
 |---|---|
-| `berm's key is missing: PATH` | An age key that a source uses is not at the path `berm.yml` gives. A note follows the path if a folder or an empty file is there. |
+| `berm's key is missing: PATH` | An age key that a container on this host needs, or the only one berm has, is not at the path `berm.yml` gives. A note follows the path if a folder or an empty file is there. |
 | `berm can't read its key: PATH: REASON` | The key file is there and berm may not open it. Look at its owner and mode. |
 | `berm.yml gives no path for the age key "NAME", which a source uses` | A source names a key that `age_keys` does not list. |
 | `berm can't see your containers.` and the runtime's own error | The socket is not mounted, `BERM_RUNTIME` names the other runtime, or the runtime is down. |
@@ -331,9 +331,14 @@ what `healthz` is for. What it can say, each line starting with
 
 The key is checked on every pass, in every delivery mode, whether or not an app
 has asked for a secret. berm looks whether the file is there and may be opened,
-and does not read it. A key that no source uses is not checked. When the key is
-back, `healthz` is healthy again within a few seconds, and in volume mode the
-delivery that failed for want of it is retried at once.
+and does not read it. When the key is back, `healthz` is healthy again within a
+few seconds, and in volume mode the delivery that failed for want of it is retried
+at once.
+
+One `berm.yml` can serve several hosts that each hold only their own key. So a key
+whose sources no container on this host uses, running or stopped, is no fault while
+berm has another that works. `healthz` then stays healthy and adds a line that
+starts with `berm: note:`. A key that no source uses is not checked at all.
 
 **Failed deliveries and where they alert.** A volume delivery that fails (a
 decrypt error, a missing key or source, a refused target) is alerted and logged
