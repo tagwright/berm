@@ -12,4 +12,4 @@ package version
 
 // Version is the build version. It mirrors the VERSION file at the repo root
 // and follows the suite's beta scheme v00.01.00bN.
-var Version = "00.01.00b1"
+var Version = "00.01.00b5"
