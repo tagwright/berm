@@ -289,7 +289,8 @@ only. None decrypts a secret or prints a value. Each takes `--config`
 - **`berm healthz`** is the health check, and the one command here that is not
   read-only reporting. It reads what the running daemon last published and exits 1
   when berm's key is missing, when berm can't see the containers or is stuck, or
-  when a container did not get its secrets. It says which. It takes `--heartbeat`
+  when berm could not deliver a container's secrets. It says which. What went wrong
+  in the container itself it can't see. It takes `--heartbeat`
   (default `/dev/shm/berm-health/heartbeat`) and `--stale-after` (default `6s`,
   three reconcile intervals). It opens no socket, loads no config, touches no key,
   and decrypts nothing, so like the rest it can never surface a value. See the next
