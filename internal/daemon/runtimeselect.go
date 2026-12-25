@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/tagwright/core/runtime"
 
@@ -23,8 +24,9 @@ const (
 )
 
 // SelectRuntime builds the container runtime named by BERM_RUNTIME (loaded into
-// config.Globals.Runtime), talking to BERM_SOCKET when set. "docker" (the
-// default when unset) builds the Docker adapter, "podman" the Podman adapter.
+// config.Globals.Runtime), talking to BERM_SOCKET when set. "docker" builds the
+// Docker adapter, "podman" the Podman adapter. Unset means Docker, unless
+// PodmanFound says only Podman is there.
 // An empty BERM_SOCKET falls back to the runtime's conventional socket path
 // (DefaultDockerSocket or DefaultPodmanSocket) rather than an empty one, since
 // the core adapter cannot build a client from an empty socket. It is exported so
@@ -37,6 +39,9 @@ func SelectRuntime(cfg *config.Config) (runtime.Runtime, error) {
 		name = cfg.Globals.Runtime
 		socket = cfg.Globals.Socket
 	}
+	if PodmanFound(cfg) {
+		name = "podman"
+	}
 	switch name {
 	case "", "docker":
 		return runtime.NewDocker(socketOrDefault(name, socket)), nil
@@ -45,6 +50,32 @@ func SelectRuntime(cfg *config.Config) (runtime.Runtime, error) {
 	default:
 		return nil, fmt.Errorf("daemon: unknown BERM_RUNTIME %q, want docker or podman", name)
 	}
+}
+
+// PodmanFound reports whether berm uses Podman without being told to: the
+// environment names neither a runtime nor a socket, Docker's socket is not
+// there, and Podman's is. A Podman setup that never set BERM_RUNTIME would
+// otherwise look for Docker forever and see no container.
+//
+// It picks the socket only. The default delivery mode stays what it was, so no
+// container is served differently than before.
+func PodmanFound(cfg *config.Config) bool {
+	if cfg != nil && (cfg.Globals.Runtime != "" || cfg.Globals.Socket != "") {
+		return false
+	}
+	return onlyPodman(DefaultDockerSocket, DefaultPodmanSocket)
+}
+
+// onlyPodman reports whether Podman's path holds a socket and Docker's does not.
+// A folder does not count: Docker makes one where it is told to mount a socket
+// that is not there.
+func onlyPodman(dockerSocket, podmanSocket string) bool {
+	return !isSocket(dockerSocket) && isSocket(podmanSocket)
+}
+
+func isSocket(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode()&os.ModeSocket != 0
 }
 
 // socketOrDefault returns socket, or the runtime's conventional socket path when

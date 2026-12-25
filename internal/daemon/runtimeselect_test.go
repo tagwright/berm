@@ -3,7 +3,14 @@
 
 package daemon
 
-import "testing"
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/tagwright/berm/internal/config"
+)
 
 // TestSocketOrDefaultNeverEmpty pins the integration finding that an unset
 // BERM_SOCKET must fall back to the runtime's conventional socket, never an
@@ -35,5 +42,49 @@ func TestSocketOrDefaultNeverEmpty(t *testing.T) {
 				t.Fatalf("socketOrDefault(%q,%q) = %q, want %q", c.runtime, c.socket, got, c.want)
 			}
 		})
+	}
+}
+
+// TestPodmanFound pins when berm uses Podman without being told to: only Podman's
+// socket is there. That covers a Podman compose file that never set BERM_RUNTIME.
+// Anything the environment names wins, and so does a Docker socket.
+func TestPodmanFound(t *testing.T) {
+	dir := t.TempDir()
+	socket := func(name string) string {
+		p := filepath.Join(dir, name)
+		l, err := net.Listen("unix", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		return p
+	}
+	docker, podman := socket("docker.sock"), socket("podman.sock")
+	gone, folder := filepath.Join(dir, "gone.sock"), filepath.Join(dir, "folder.sock")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, docker, podman string
+		want                 bool
+	}{
+		{"only podman", gone, podman, true},
+		{"a folder where docker's socket was to be mounted", folder, podman, true},
+		{"both", docker, podman, false},
+		{"only docker", docker, gone, false},
+		{"neither", gone, gone, false},
+		{"a folder where podman's socket was to be mounted", gone, folder, false},
+	}
+	for _, c := range cases {
+		if got := onlyPodman(c.docker, c.podman); got != c.want {
+			t.Errorf("%s: onlyPodman = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	// What the environment names is never second-guessed, whatever is on disk.
+	for _, g := range []config.Globals{{Runtime: "docker"}, {Runtime: "podman"}, {Socket: "/custom.sock"}} {
+		if PodmanFound(&config.Config{Globals: g}) {
+			t.Errorf("PodmanFound with %+v set, want false", g)
+		}
 	}
 }

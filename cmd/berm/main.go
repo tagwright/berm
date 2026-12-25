@@ -81,12 +81,14 @@ func newRootCmd() *cobra.Command {
 func newHealthzCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "healthz",
-		Short: "Liveness probe: exit 0 only if the daemon's reconcile loop is beating",
+		Short: "Health check: exit 0 only if berm can do its work, else say what is wrong",
 		Long: "Read the daemon's reconcile heartbeat and exit 0 when it is fresh, " +
-			"nonzero when it is stale or missing. It is the container healthcheck for " +
-			"the distroless daemon image (which has no shell), and it detects a " +
-			"hung-but-running daemon that a bare process check would call healthy. " +
-			"It reads a timestamp file only: no socket, no config, no decrypt, no secret.",
+			"nonzero when it is stale or missing, when berm's key is missing, or when a " +
+			"container cannot get its secrets. It says which. It is the container " +
+			"healthcheck for the distroless daemon image (which has no shell), and it " +
+			"detects a hung-but-running daemon that a bare process check would call " +
+			"healthy. It reads the daemon's own small report files only: no socket, no " +
+			"config, no key, no decrypt, no secret.",
 		Args: cobra.NoArgs,
 		RunE: runHealthz,
 	}
@@ -95,9 +97,9 @@ func newHealthzCmd() *cobra.Command {
 	return cmd
 }
 
-// runHealthz reads the reconcile heartbeat and reports liveness. It returns an
-// error (which becomes berm's nonzero exit) when the heartbeat is stale or
-// missing, so it is usable directly as a compose healthcheck CMD.
+// runHealthz reads what the daemon last reported and says whether berm is well.
+// It returns an error (which becomes berm's nonzero exit) when it is not, so it
+// is usable directly as a compose healthcheck CMD.
 func runHealthz(cmd *cobra.Command, _ []string) error {
 	path, _ := cmd.Flags().GetString("heartbeat")
 	staleAfter, _ := cmd.Flags().GetDuration("stale-after")
@@ -138,6 +140,10 @@ func runDaemon(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	defer rt.Close()
+	if daemon.PodmanFound(cfg) {
+		log.Info("BERM_RUNTIME is not set and only Podman's socket is here, so berm uses Podman. Set BERM_RUNTIME=podman to say so.",
+			"socket", daemon.DefaultPodmanSocket)
+	}
 
 	// The backend holds the age key by path only; it never reads the key
 	// material itself (the sops subprocess does, at decrypt time).
