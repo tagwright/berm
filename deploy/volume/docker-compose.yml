@@ -35,6 +35,14 @@ services:
     environment:
       BERM_SOURCES_ROOT: /var/lib/berm/sources
       BERM_DEFAULT_DELIVERY: volume
+    # Healthy only while berm can do its work. When it can't, this says why:
+    #   docker compose exec berm berm healthz
+    healthcheck:
+      test: ["CMD", "berm", "healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
   # The waiter blocks until the daemon has written the manifest into the shared

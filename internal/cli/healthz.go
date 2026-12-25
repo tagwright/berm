@@ -33,24 +33,45 @@ import (
 // compose in deploy/ gates an app on this daemon being healthy, so an unhealthy
 // report never blocks another app's start.
 //
-// It reads two small files and nothing else: it opens no socket, loads no
-// config, and decrypts nothing, so it can never surface a secret value. Its
-// output names only paths, durations, and container, service and class tokens.
+// A missing age key is a fault of berm itself and not of one container, so it is
+// said first and in words, in every delivery mode: a client- or hook-mode app
+// asks for its secret only when it starts, and nothing else would show the key
+// is gone until then.
+//
+// It reads the daemon's own small report files and nothing else: it opens no
+// socket, loads no config, touches no key and decrypts nothing, so it can never
+// surface a secret value. Its output names only paths, durations, container,
+// service and class tokens, and the error of a runtime that does not answer.
 func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) error {
+	keys, kerr := daemon.ReadKeyErrors(path)
+	if kerr != nil {
+		fmt.Fprintf(w, "berm: unhealthy: the key report beside %s is unreadable: %v\n", path, kerr)
+		return fmt.Errorf("berm healthz: unreadable key report")
+	}
 	fresh, age, err := daemon.HeartbeatFresh(path, now, staleAfter)
+	if !fresh {
+		// A pass that could not list the containers leaves its reason here. A pass
+		// that hung leaves none, so the lines below speak for it.
+		if why, werr := daemon.ReadRuntimeError(path); werr == nil && len(why) > 0 {
+			printKeys(w, keys)
+			fmt.Fprintf(w, "berm: unhealthy: berm can't see your containers. Is the runtime's socket mounted into berm, and does BERM_RUNTIME name the right one? %s\n", why[0])
+			return fmt.Errorf("berm healthz: cannot list the containers")
+		}
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
-			fmt.Fprintf(w, "berm: unhealthy: no heartbeat at %s; the daemon reconcile loop is not running\n", path)
+			fmt.Fprintf(w, "berm: unhealthy: no heartbeat at %s; berm is still starting, or it can't write there. Its log says which\n", path)
 			return fmt.Errorf("berm healthz: no heartbeat at %s", path)
 		}
 		fmt.Fprintf(w, "berm: unhealthy: heartbeat at %s is unreadable: %v\n", path, err)
 		return fmt.Errorf("berm healthz: unreadable heartbeat")
 	}
 	if !fresh {
-		fmt.Fprintf(w, "berm: unhealthy: heartbeat at %s is %s old (threshold %s); the reconcile loop is not progressing\n",
+		fmt.Fprintf(w, "berm: unhealthy: heartbeat at %s is %s old (threshold %s); berm is stuck. Restart it\n",
 			path, age.Round(time.Millisecond), staleAfter)
 		return fmt.Errorf("berm healthz: stale heartbeat")
 	}
+	printKeys(w, keys)
 	standing, rerr := daemon.ReadDeliveryErrors(path)
 	if rerr != nil {
 		fmt.Fprintf(w, "berm: unhealthy: the delivery error file beside %s is unreadable: %v\n", path, rerr)
@@ -63,7 +84,17 @@ func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) 
 		}
 		return fmt.Errorf("berm healthz: %d standing error(s)", len(standing))
 	}
+	if len(keys) > 0 {
+		return fmt.Errorf("berm healthz: a key is missing or can't be used")
+	}
 	fmt.Fprintf(w, "berm: healthy: reconcile loop last beat %s ago (threshold %s)\n",
 		age.Round(time.Millisecond), staleAfter)
 	return nil
+}
+
+// printKeys says what is wrong with berm's own keys, one line each.
+func printKeys(w io.Writer, keys []string) {
+	for _, l := range keys {
+		fmt.Fprintf(w, "berm: unhealthy: %s\n", l)
+	}
 }

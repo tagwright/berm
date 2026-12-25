@@ -6,7 +6,6 @@ package daemon
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/tagwright/berm/internal/delivery"
-	"github.com/tagwright/berm/internal/wire"
 )
 
 // DefaultDeliveryRetryBackoff is how long a failed volume delivery is left alone
@@ -174,8 +172,10 @@ func (s *failureStore) lines() []string {
 }
 
 // sourceSignature names the current state of a plan's sources: the ciphertext
-// hash of each, read without decrypting. A source that cannot be hashed (missing
-// file) signs as "unreadable", so it changes the moment the file appears.
+// hash of each, read without decrypting, and the size and time of its key file. A
+// source that cannot be hashed (missing file) signs as "unreadable", so it
+// changes the moment the file appears. The key is part of it so that a delivery
+// that failed for want of the key is retried when the key is back.
 func (d *Daemon) sourceSignature(plan delivery.Plan) string {
 	m, err := delivery.BuildManifest(plan, d.opener, d.now())
 	if err != nil {
@@ -183,52 +183,38 @@ func (d *Daemon) sourceSignature(plan delivery.Plan) string {
 	}
 	var parts []string
 	for _, f := range m.Files {
-		parts = append(parts, f.Source+"="+f.CipherHash)
+		parts = append(parts, f.Source+"="+f.CipherHash+d.keyStamp(f.Source))
 	}
 	for _, r := range m.Renders {
-		parts = append(parts, r.Source+"="+r.CipherHash)
+		parts = append(parts, r.Source+"="+r.CipherHash+d.keyStamp(r.Source))
 	}
 	for _, e := range m.Env {
-		parts = append(parts, e.Source+"="+e.CipherHash)
+		parts = append(parts, e.Source+"="+e.CipherHash+d.keyStamp(e.Source))
 	}
 	return strings.Join(parts, ",")
 }
 
+// keyStamp names the state of a source's key file: its size and time, or nothing
+// when there is no such file.
+func (d *Daemon) keyStamp(source string) string {
+	_, path, _ := keyFile(d.berm, source)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("@%d.%d", fi.Size(), fi.ModTime().UnixNano())
+}
+
 // writeDeliveryErrors publishes the standing delivery errors beside the
-// heartbeat. An empty set writes an empty file, which healthz reads as healthy.
+// heartbeat.
 func (d *Daemon) writeDeliveryErrors() {
-	if d.heartbeatPath == "" {
-		return
-	}
-	path := filepath.Join(filepath.Dir(d.heartbeatPath), deliveryErrorsFile)
-	body := strings.Join(d.fails.lines(), "\n")
-	if body != "" {
-		body += "\n"
-	}
-	owner := fmt.Sprintf("%d", os.Getuid())
-	if err := wire.WriteBytesFile(path, owner, "0644", false, []byte(body)); err != nil {
-		d.log.Warn("delivery errors write failed", "path", path, "err", err.Error())
-	}
+	d.writeReport(deliveryErrorsFile, d.fails.lines())
 }
 
 // ReadDeliveryErrors returns the standing delivery error lines published beside
-// the heartbeat at heartbeatPath. A missing file is none, since an older daemon
-// or one that has not yet beaten publishes nothing.
+// the heartbeat at heartbeatPath.
 func ReadDeliveryErrors(heartbeatPath string) ([]string, error) {
-	b, err := os.ReadFile(filepath.Join(filepath.Dir(heartbeatPath), deliveryErrorsFile))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			out = append(out, l)
-		}
-	}
-	return out, nil
+	return readReport(heartbeatPath, deliveryErrorsFile)
 }
 
 // onceLog remembers which cause a container's notice was last logged for, so a

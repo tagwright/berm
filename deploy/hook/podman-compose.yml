@@ -22,8 +22,8 @@ services:
     security_opt:
       - no-new-privileges:true
     volumes:
-      # The Podman socket, read-only. Rootful path shown. For rootless Podman use
-      # ${XDG_RUNTIME_DIR}/podman/podman.sock instead.
+      # The Podman socket, read-only. Rootful path shown. For rootless Podman put
+      # ${XDG_RUNTIME_DIR}/podman/podman.sock on the left and leave the right side.
       - /run/podman/podman.sock:/run/podman/podman.sock:ro
       - ./berm.yml:/etc/berm/berm.yml:ro
       - ./secrets/sources:/var/lib/berm/sources:ro
@@ -36,6 +36,15 @@ services:
     environment:
       BERM_SOURCES_ROOT: /var/lib/berm/sources
       BERM_DEFAULT_DELIVERY: hook
+      BERM_RUNTIME: podman
+    # Healthy only while berm can do its work. When it can't, this says why:
+    #   podman-compose exec berm berm healthz
+    healthcheck:
+      test: ["CMD", "berm", "healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
   # An example app. The image is untouched. The hook writes the secret into

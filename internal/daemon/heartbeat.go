@@ -4,27 +4,40 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/tagwright/berm/internal/backend"
+	"github.com/tagwright/berm/internal/config"
 	"github.com/tagwright/berm/internal/wire"
 )
 
 // DefaultHeartbeatPath is where the daemon writes its liveness heartbeat: a tiny
-// file on a writable tmpfs, updated after every reconcile pass. It is NOT a
-// secret (it holds only a timestamp), so it lives on its own tmpfs mount kept
-// well away from the secret paths, and `berm healthz` reads it to tell a
-// reconcile loop that is still ticking from one that has hung.
+// file in memory, updated after every reconcile pass. It is NOT a secret (it
+// holds only a timestamp), so it lives well away from the secret paths, and
+// `berm healthz` reads it to tell a reconcile loop that is still ticking from
+// one that has hung.
 //
-// The path is deliberately its own top-level mount (/run/berm-health), not
-// nested under /run/berm, so it never collides with the socket, the age-key
-// mount, or a volume-mode shared volume in any of the three deploy topologies.
-// The gated deploy adds the matching `tmpfs: - /run/berm-health` to the daemon
-// service (see docs/OPERATIONS.md).
-const DefaultHeartbeatPath = "/run/berm-health/heartbeat"
+// It sits under /dev/shm because Docker and Podman mount that as writable memory
+// in every container, a read-only one included. A path that needs a mount of its
+// own would read unhealthy in every deployment whose compose file predates it.
+const DefaultHeartbeatPath = "/dev/shm/berm-health/heartbeat"
+
+// keyErrorsFile and runtimeErrorFile sit beside the heartbeat, one plain line
+// per fault of berm itself, as the last reconcile pass found it. A container's
+// own failure goes in deliveryErrorsFile instead.
+const (
+	keyErrorsFile    = "key-errors"
+	runtimeErrorFile = "runtime-error"
+)
 
 // DefaultHeartbeatStaleAfter is how old the heartbeat may be before `berm
 // healthz` reports the daemon unhealthy. It is three reconcile intervals, so a
@@ -92,4 +105,133 @@ func (d *Daemon) beat() {
 	if err := WriteHeartbeat(d.heartbeatPath, d.now()); err != nil {
 		d.log.Warn("heartbeat write failed", "path", d.heartbeatPath, "err", err.Error())
 	}
+}
+
+// writeReport publishes lines in the named file beside the heartbeat, for
+// `berm healthz` to read. No lines is an empty file, which reads as no fault.
+func (d *Daemon) writeReport(name string, lines []string) {
+	if d.heartbeatPath == "" {
+		return
+	}
+	path := filepath.Join(filepath.Dir(d.heartbeatPath), name)
+	body := strings.Join(lines, "\n")
+	if body != "" {
+		body += "\n"
+	}
+	if err := wire.WriteBytesFile(path, strconv.Itoa(os.Getuid()), "0644", false, []byte(body)); err != nil {
+		d.log.Warn("health report write failed", "path", path, "err", err.Error())
+	}
+}
+
+// readReport returns the lines of the named file beside the heartbeat. A missing
+// file is none: a daemon that has not finished a pass has published nothing.
+func readReport(heartbeatPath, name string) ([]string, error) {
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(heartbeatPath), name))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			out = append(out, l)
+		}
+	}
+	return out, nil
+}
+
+// ReadKeyErrors returns what is wrong with berm's own age keys, one line each.
+func ReadKeyErrors(heartbeatPath string) ([]string, error) {
+	return readReport(heartbeatPath, keyErrorsFile)
+}
+
+// ReadRuntimeError returns why the last reconcile pass could not list the
+// containers, or nothing when it could.
+func ReadRuntimeError(heartbeatPath string) ([]string, error) {
+	return readReport(heartbeatPath, runtimeErrorFile)
+}
+
+// checkKeys looks at the age keys the sources use, publishes what is wrong with
+// them and logs it once. It runs every pass and in every delivery mode, since a
+// client- or hook-mode app asks for its secret only when it starts, and berm
+// without its key would read healthy until then.
+func (d *Daemon) checkKeys() {
+	lines := keyErrors(d.berm)
+	for _, l := range lines {
+		if !slices.Contains(d.keyErrs, l) {
+			d.log.Error(l)
+		}
+	}
+	if len(lines) == 0 && len(d.keyErrs) > 0 {
+		d.log.Info("berm has its key again")
+	}
+	d.keyErrs = lines
+	d.writeReport(keyErrorsFile, lines)
+}
+
+// keyErrors names every age key that a source uses and berm does not have, one
+// sorted line each. A key no source uses is left out: nothing depends on it.
+func keyErrors(cfg *config.Config) []string {
+	var out []string
+	for name := range cfg.Sources {
+		if l := keyError(cfg, name); l != "" && !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// keyError says what is wrong with the key file of one source, or nothing. It
+// opens the file to learn whether it may be read, and reads none of it: the key
+// stays out of this process. A folder is what Docker leaves where it was told to
+// mount a file that is not there.
+func keyError(cfg *config.Config, source string) string {
+	name, path, ok := keyFile(cfg, source)
+	if !ok {
+		return fmt.Sprintf("berm.yml gives no path for the age key %q, which a source uses", name)
+	}
+	const missing = "berm's key is missing: "
+	fi, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return missing + path
+	case err != nil:
+		return unreadable(path, err)
+	case fi.IsDir():
+		return missing + path + " (a folder is there, not a file)"
+	case !fi.Mode().IsRegular():
+		return missing + path + " (what is there is not a file)"
+	case fi.Size() == 0:
+		return missing + path + " (the file is empty)"
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return unreadable(path, err)
+	}
+	f.Close()
+	return ""
+}
+
+// unreadable words a key file that is there but closed to berm. It does not say
+// missing: making a new key is the wrong repair for a wrong permission.
+func unreadable(path string, err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	return fmt.Sprintf("berm can't read its key: %s: %v", path, err)
+}
+
+// keyFile resolves the age key a source uses to its name and path. ok is false
+// when berm.yml does not list the key.
+func keyFile(cfg *config.Config, source string) (name, path string, ok bool) {
+	name = cfg.Sources[source].AgeKey
+	if name == "" {
+		name = backend.DefaultAgeKey
+	}
+	path, ok = cfg.AgeKeys[name]
+	return name, path, ok
 }

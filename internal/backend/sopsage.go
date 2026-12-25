@@ -41,9 +41,9 @@ func NewSOPSAge(keyPaths map[string]string) *SOPSAge {
 	return &SOPSAge{keyPaths: keyPaths}
 }
 
-// defaultAgeKey is the age key name a source falls back to when it names none,
+// DefaultAgeKey is the age key name a source falls back to when it names none,
 // matching berm.yml's "age_key defaults to default" rule.
-const defaultAgeKey = "default"
+const DefaultAgeKey = "default"
 
 // Open satisfies Backend. It validates the source's format, resolves its age
 // key name to a host path, and confirms both the key file and the ciphertext
@@ -58,7 +58,7 @@ func (s *SOPSAge) Open(ctx context.Context, src Sealed) (Opened, error) {
 
 	keyName := src.KeyRef
 	if keyName == "" {
-		keyName = defaultAgeKey
+		keyName = DefaultAgeKey
 	}
 	keyPath, ok := s.keyPaths[keyName]
 	if !ok {

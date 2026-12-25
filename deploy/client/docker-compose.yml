@@ -18,8 +18,8 @@ services:
     # No egress. The daemon never phones out.
     network_mode: none
     # Optional hardening: the daemon needs no writable rootfs (its plaintext
-    # window is memory-only via memguard, and it writes only into the socket
-    # volume). A read-only rootfs plus no-new-privileges tightens the blast
+    # window is memory-only via memguard, and it writes only into the volumes
+    # below and its health report in /dev/shm). A read-only rootfs plus no-new-privileges tightens the blast
     # radius further.
     read_only: true
     security_opt:
@@ -43,6 +43,14 @@ services:
     environment:
       BERM_SOURCES_ROOT: /var/lib/berm/sources
       BERM_DEFAULT_DELIVERY: client
+    # Healthy only while berm can do its work. When it can't, this says why:
+    #   docker compose exec berm berm healthz
+    healthcheck:
+      test: ["CMD", "berm", "healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
   # An example app. Its image (./app) COPY --from's berm-client and wraps its

@@ -5,7 +5,6 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,11 +107,15 @@ func (d *Daemon) runReconcile(ctx context.Context) {
 // and the runtime answers. A pass that hangs (a wedged runtime socket, say)
 // never reaches the beat, and neither does one whose container listing failed
 // (the Docker API gone), so the heartbeat goes stale and `berm healthz` reports
-// the daemon unhealthy though its PID lives on.
+// the daemon unhealthy though its PID lives on. The reason for a failed listing
+// is published, so healthz can say it once the beat is stale.
 func (d *Daemon) reconcilePass(ctx context.Context) {
+	d.checkKeys()
 	if err := d.reconcileVolumes(ctx); err != nil {
+		d.writeReport(runtimeErrorFile, []string{strings.Join(strings.Fields(err.Error()), " ")})
 		return
 	}
+	d.writeReport(runtimeErrorFile, nil)
 	d.beat()
 }
 
@@ -132,7 +135,7 @@ func (d *Daemon) reconcileVolumes(ctx context.Context) error {
 	containers, err := d.rt.List(ctx)
 	if err != nil {
 		d.log.Warn("reconcile list failed", "err", err.Error())
-		return fmt.Errorf("reconcile: list containers: %w", err)
+		return err
 	}
 	live := make(map[string]struct{}, len(containers))
 	standing := map[string]deliveryFailure{}
