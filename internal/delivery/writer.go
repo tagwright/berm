@@ -13,16 +13,18 @@ import (
 )
 
 // WriteFile lands one resolved file delivery on tmpfs, decrypting via the
-// backend straight into the destination file descriptor. This is the path the
-// hook and volume mechanisms use, where the daemon writes into the target
-// itself. A whole binary payload streams off Go's managed heap (WritePayload
-// wires the sops pipe to the file). A single dotenv key necessarily buffers in
-// the backend to parse the one value out, then streams that value to the file.
+// backend straight into the destination file descriptor. This is the path volume
+// mode uses, where the daemon writes into the target itself. rootfd is the volume,
+// which the app can write in too, so the target's path is resolved inside it and
+// no link the app leaves there leads out. A whole binary payload streams off Go's
+// managed heap (WritePayload wires the sops pipe to the file). A single dotenv key
+// necessarily buffers in the backend to parse the one value out, then streams that
+// value to the file.
 //
 // requireTmpfs enforces the no-plaintext-on-persistent-disk contract and is
 // always set in production. It streams temp-then-rename, so a failed decrypt
 // publishes nothing.
-func WriteFile(ctx context.Context, opener Opener, ft FileTarget, requireTmpfs bool) error {
+func WriteFile(ctx context.Context, opener Opener, rootfd int, ft FileTarget, requireTmpfs bool) error {
 	op, err := opener.OpenSource(ctx, ft.Source)
 	if err != nil {
 		return fmt.Errorf("delivery: open source %q for file %q: %w", ft.Source, ft.Name, err)
@@ -35,18 +37,18 @@ func WriteFile(ctx context.Context, opener Opener, ft FileTarget, requireTmpfs b
 		}
 		return op.WriteValue(w, ft.Key)
 	}
-	if _, err := wire.WriteTmpfsFile(ft.Path, ft.Owner, ft.Mode, requireTmpfs, produce); err != nil {
+	if _, err := wire.WriteTmpfsFileInRoot(rootfd, ft.Path, ft.Owner, ft.Mode, requireTmpfs, produce); err != nil {
 		return fmt.Errorf("delivery: write file %q: %w", ft.Name, err)
 	}
 	return nil
 }
 
-// WriteRender lands one whole-source render on tmpfs. berm.dotenv writes the
-// whole default source as one KEY=VALUE dotenv file. berm.envdir writes one file
-// per key under a directory, named for the key, the s6-overlay
-// container_environment style. Both stream each value from the backend into the
-// destination file descriptor.
-func WriteRender(ctx context.Context, opener Opener, rt RenderTarget, requireTmpfs bool) error {
+// WriteRender lands one whole-source render on tmpfs, inside rootfd as WriteFile
+// does. berm.dotenv writes the whole default source as one KEY=VALUE dotenv file.
+// berm.envdir writes one file per key under a directory, named for the key, the
+// s6-overlay container_environment style. Both stream each value from the backend
+// into the destination file descriptor.
+func WriteRender(ctx context.Context, opener Opener, rootfd int, rt RenderTarget, requireTmpfs bool) error {
 	op, err := opener.OpenSource(ctx, rt.Source)
 	if err != nil {
 		return fmt.Errorf("delivery: open source %q for render: %w", rt.Source, err)
@@ -81,7 +83,7 @@ func WriteRender(ctx context.Context, opener Opener, rt RenderTarget, requireTmp
 			}
 			return total, nil
 		}
-		if _, err := wire.WriteTmpfsFile(rt.Path, rt.Owner, rt.Mode, requireTmpfs, produce); err != nil {
+		if _, err := wire.WriteTmpfsFileInRoot(rootfd, rt.Path, rt.Owner, rt.Mode, requireTmpfs, produce); err != nil {
 			return fmt.Errorf("delivery: write dotenv render: %w", err)
 		}
 		return nil
@@ -93,7 +95,7 @@ func WriteRender(ctx context.Context, opener Opener, rt RenderTarget, requireTmp
 			produce := func(w io.Writer) (int64, error) {
 				return op.WriteValue(w, key)
 			}
-			if _, err := wire.WriteTmpfsFile(dst, rt.Owner, rt.Mode, requireTmpfs, produce); err != nil {
+			if _, err := wire.WriteTmpfsFileInRoot(rootfd, dst, rt.Owner, rt.Mode, requireTmpfs, produce); err != nil {
 				return fmt.Errorf("delivery: write envdir file %q: %w", key, err)
 			}
 		}

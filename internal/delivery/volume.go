@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/tagwright/berm/internal/wire"
 )
 
@@ -98,28 +100,37 @@ func applyVolume(ctx context.Context, plan Plan, opener Opener, volumeMountPath 
 	if volumeMountPath == "" {
 		return errors.New("delivery: volume mount path is empty")
 	}
+	// The app writes in this volume too, so nothing in it is trusted: every path is
+	// resolved inside it. A link that led out would reach whatever berm can, another
+	// app's volume first of all. The volume's own folder comes from the mount and is
+	// never made here: one that is missing means that nothing is mounted.
+	rootfd, err := unix.Open(volumeMountPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("delivery: open the volume at %q: %w", volumeMountPath, err)
+	}
+	defer unix.Close(rootfd)
 
 	// Files and renders first. The manifest is written only after every one of
 	// these succeeds, so the ready signal never appears over a partial delivery.
 	for _, ft := range plan.Files {
-		dst, err := rebaseIntoVolume(ft.Path, volumeMountPath)
+		dst, err := rebaseIntoVolume(ft.Path)
 		if err != nil {
 			return fmt.Errorf("delivery: volume file %q: %w", ft.Name, err)
 		}
 		rebased := ft
 		rebased.Path = dst
-		if err := WriteFile(ctx, opener, rebased, requireTmpfs); err != nil {
+		if err := WriteFile(ctx, opener, rootfd, rebased, requireTmpfs); err != nil {
 			return err
 		}
 	}
 	for _, rt := range plan.Renders {
-		dst, err := rebaseIntoVolume(rt.Path, volumeMountPath)
+		dst, err := rebaseIntoVolume(rt.Path)
 		if err != nil {
 			return fmt.Errorf("delivery: volume render: %w", err)
 		}
 		rebased := rt
 		rebased.Path = dst
-		if err := WriteRender(ctx, opener, rebased, requireTmpfs); err != nil {
+		if err := WriteRender(ctx, opener, rootfd, rebased, requireTmpfs); err != nil {
 			return err
 		}
 	}
@@ -135,22 +146,21 @@ func applyVolume(ctx context.Context, plan Plan, opener Opener, volumeMountPath 
 	if err != nil {
 		return err
 	}
-	manDst, err := rebaseIntoVolume(DefaultManifestPath, volumeMountPath)
+	manDst, err := rebaseIntoVolume(DefaultManifestPath)
 	if err != nil {
 		return fmt.Errorf("delivery: volume manifest path: %w", err)
 	}
-	if err := WriteManifest(manDst, data, requireTmpfs); err != nil {
+	if err := WriteManifest(rootfd, manDst, data, requireTmpfs); err != nil {
 		return err
 	}
 	return nil
 }
 
-// rebaseIntoVolume maps a container-absolute delivery path to its destination
-// under the daemon-side volume mount, by stripping the assumed in-container
-// volume root and rejoining under volumeMountPath. A path that does not live
+// rebaseIntoVolume maps a container-absolute delivery path to its path inside the
+// volume, by stripping the assumed in-container volume root. A path that does not live
 // under the volume root is refused: volume mode can only place files inside the
 // shared volume.
-func rebaseIntoVolume(containerPath, volumeMountPath string) (string, error) {
+func rebaseIntoVolume(containerPath string) (string, error) {
 	rel, err := filepath.Rel(volumeContainerRoot, filepath.Clean(containerPath))
 	if err != nil {
 		return "", fmt.Errorf("cannot rebase %q under %q: %w", containerPath, volumeContainerRoot, err)
@@ -158,7 +168,7 @@ func rebaseIntoVolume(containerPath, volumeMountPath string) (string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q is not under the volume mount root %q, so volume mode cannot deliver it", containerPath, volumeContainerRoot)
 	}
-	return filepath.Join(volumeMountPath, rel), nil
+	return filepath.Join("/", rel), nil
 }
 
 // ManifestReady is the volume waiter's ready-signal check. It returns true once

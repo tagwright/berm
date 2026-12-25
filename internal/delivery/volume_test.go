@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/tagwright/berm/internal/backend"
 )
 
@@ -152,5 +154,132 @@ func TestManifestReadyOnCorruptManifest(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("a corrupt manifest must surface an error")
+	}
+}
+
+// envdirPlan writes one file per key into a folder of the volume.
+func envdirPlan() Plan {
+	return Plan{
+		Container: "vol123", Service: "webapp", Mechanism: MechVolume,
+		Renders: []RenderTarget{{Kind: RenderEnvdir, Source: "webapp", Path: "/run/berm/env", Owner: "1000:1000", Mode: "0400"}},
+	}
+}
+
+// TestApplyVolumeStaysInVolume pins that an app, which can write in its volume,
+// cannot turn a folder there into a link and have berm write through it. berm sees
+// every app's volume, so the secret would land in another app's, over its file.
+func TestApplyVolumeStaysInVolume(t *testing.T) {
+	for name, c := range map[string]struct {
+		plan   Plan
+		folder string // turned into a link
+		theirs string // the file a write through the link would replace
+		target func(vol, other string) string
+	}{
+		"file, absolute":   {fullVolumePlan(), "tls", "server.key", func(_, other string) string { return other }},
+		"file, climbing":   {fullVolumePlan(), "tls", "server.key", func(_, _ string) string { return "../other" }},
+		"file, magic":      {fullVolumePlan(), "tls", "server.key", func(_, other string) string { return "/proc/self/root" + other }},
+		"envdir, absolute": {envdirPlan(), "env", "DB_PASSWORD", func(_, other string) string { return other }},
+		"envdir, climbing": {envdirPlan(), "env", "DB_PASSWORD", func(_, _ string) string { return "../other" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, req := tmpfsTestDir(t)
+			vol, other := filepath.Join(dir, "vol"), filepath.Join(dir, "other")
+			for _, d := range []string{vol, other} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			theirs := filepath.Join(other, c.theirs)
+			if err := os.WriteFile(theirs, []byte("theirs"), 0o400); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(c.target(vol, other), filepath.Join(vol, c.folder)); err != nil {
+				t.Fatal(err)
+			}
+			if err := applyVolume(context.Background(), c.plan, testFixture(), vol, time.Unix(1_700_000_000, 0), req); err == nil {
+				t.Error("a link out of the volume was accepted")
+			}
+			if got, err := os.ReadFile(theirs); err != nil || string(got) != "theirs" {
+				t.Errorf("the other app's file is now %q (err %v)", got, err)
+			}
+			if left, _ := os.ReadDir(other); len(left) != 1 {
+				t.Errorf("berm wrote in the other app's volume: %v", left)
+			}
+			if ready, _ := ManifestReady(manifestPathIn(vol)); ready {
+				t.Error("the ready signal is there after a failed delivery")
+			}
+		})
+	}
+	// A link that stays in the volume is the app's own business.
+	vol, req := tmpfsTestDir(t)
+	if err := os.Mkdir(filepath.Join(vol, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(vol, "tls")); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyVolume(context.Background(), fullVolumePlan(), testFixture(), vol, time.Unix(1_700_000_000, 0), req); err != nil {
+		t.Fatalf("a link inside the volume: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(vol, "real", "server.key")); err != nil {
+		t.Errorf("not written through the link inside the volume: %v", err)
+	}
+}
+
+// TestApplyVolumeHoldsAgainstASwap pins that the app gains nothing by swapping the
+// folder for a link while berm writes.
+func TestApplyVolumeHoldsAgainstASwap(t *testing.T) {
+	dir, req := tmpfsTestDir(t)
+	vol, other := filepath.Join(dir, "vol"), filepath.Join(dir, "other")
+	folder, spare := filepath.Join(vol, "env"), filepath.Join(vol, "spare")
+	for _, d := range []string{folder, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(other, spare); err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = unix.Renameat2(unix.AT_FDCWD, folder, unix.AT_FDCWD, spare, unix.RENAME_EXCHANGE)
+			}
+		}
+	}()
+	written, refused := 0, 0
+	for range 1000 {
+		if err := applyVolume(context.Background(), envdirPlan(), testFixture(), vol, time.Unix(1_700_000_000, 0), req); err == nil {
+			written++
+		} else {
+			refused++
+		}
+	}
+	close(stop)
+	<-done
+	if left, _ := os.ReadDir(other); len(left) > 0 {
+		t.Errorf("a secret reached the other app's volume: %v", left)
+	}
+	if written == 0 || refused == 0 {
+		t.Errorf("%d written and %d refused, so the swap was never met", written, refused)
+	}
+}
+
+// TestApplyVolumeNeedsTheMount pins that berm does not make the folder of a volume
+// that is not mounted. The secret would land in berm's own memory, or fail there,
+// and the volume would count as mounted from then on.
+func TestApplyVolumeNeedsTheMount(t *testing.T) {
+	dir, req := tmpfsTestDir(t)
+	vol := filepath.Join(dir, "vol")
+	if err := applyVolume(context.Background(), fullVolumePlan(), testFixture(), vol, time.Unix(1_700_000_000, 0), req); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a volume that is not mounted: %v, want not found", err)
+	}
+	if _, err := os.Stat(vol); err == nil {
+		t.Error("berm made the folder")
 	}
 }

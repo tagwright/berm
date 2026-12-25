@@ -150,13 +150,13 @@ func ParseManifest(data []byte) (*Manifest, error) {
 	return &m, nil
 }
 
-// WriteManifest lands the serialized manifest atomically at path (default
-// DefaultManifestPath) on tmpfs. The manifest is non-secret, but it still lands
-// on tmpfs and via temp-then-rename, because its atomic appearance is the ready
-// signal a waiter blocks on. Mode 0444, owner 0:0, so any process in the
-// container can read the signal.
-func WriteManifest(path string, data []byte, requireTmpfs bool) error {
-	if err := wire.WriteBytesFile(path, "0:0", "0444", requireTmpfs, data); err != nil {
+// WriteManifest lands the serialized manifest atomically at path inside rootfd, on
+// tmpfs. The manifest is non-secret, but it still lands on tmpfs and via
+// temp-then-rename, because its atomic appearance is the ready signal a waiter
+// blocks on. Mode 0444, owner 0:0, so any process in the container can read the
+// signal.
+func WriteManifest(rootfd int, path string, data []byte, requireTmpfs bool) error {
+	if err := wire.WriteBytesInRoot(rootfd, path, "0:0", "0444", requireTmpfs, data); err != nil {
 		return fmt.Errorf("delivery: write manifest: %w", err)
 	}
 	return nil

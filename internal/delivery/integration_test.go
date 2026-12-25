@@ -283,7 +283,7 @@ func TestWriteFileEndToEnd(t *testing.T) {
 		Name: "tls", Source: "webapp-tls", Format: backend.FormatBinary, Whole: true,
 		Path: dst, Owner: "1000:1000", Mode: "0440",
 	}
-	if err := WriteFile(context.Background(), opener, ft, req); err != nil {
+	if err := WriteFile(context.Background(), opener, hostRoot(t), ft, req); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	got, _ := os.ReadFile(dst)

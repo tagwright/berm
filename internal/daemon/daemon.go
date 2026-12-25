@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tagwright/core/runtime"
@@ -487,6 +488,7 @@ var failureClasses = []struct {
 	{backend.ErrWrongFormat, "wrong_format"},
 	{delivery.ErrEnvUnsupported, "env_unsupported"},
 	{wire.ErrNotTmpfs, "not_tmpfs"},
+	{syscall.ENOSYS, "kernel_too_old"},
 	{context.DeadlineExceeded, "timeout"},
 	{context.Canceled, "canceled"},
 	{fs.ErrPermission, "permission_denied"},

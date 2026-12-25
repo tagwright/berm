@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
 )
@@ -37,7 +39,7 @@ func TestWriteFileDotenvKey(t *testing.T) {
 		Key: "DB_PASSWORD", Path: path, Owner: "1000:1000", Mode: "0400",
 		PointerVar: "DB_PASSWORD_FILE",
 	}
-	if err := WriteFile(context.Background(), testFixture(), ft, req); err != nil {
+	if err := WriteFile(context.Background(), testFixture(), hostRoot(t), ft, req); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	got, _ := os.ReadFile(path)
@@ -60,7 +62,7 @@ func TestWriteFileBinaryWhole(t *testing.T) {
 		Name: "tls-key", Source: "webapp-tls", Format: backend.FormatBinary,
 		Whole: true, Path: path, Owner: "1000:1000", Mode: "0440",
 	}
-	if err := WriteFile(context.Background(), testFixture(), ft, req); err != nil {
+	if err := WriteFile(context.Background(), testFixture(), hostRoot(t), ft, req); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	got, _ := os.ReadFile(path)
@@ -74,11 +76,22 @@ func TestWriteFileBinaryWhole(t *testing.T) {
 	}
 }
 
+// hostRoot opens "/", so a test's own absolute paths mean what they say.
+func hostRoot(t *testing.T) int {
+	t.Helper()
+	fd, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Close(fd) })
+	return fd
+}
+
 func TestWriteRenderDotenv(t *testing.T) {
 	dir, req := tmpfsTestDir(t)
 	path := filepath.Join(dir, "env")
 	rt := RenderTarget{Kind: RenderDotenv, Source: "webapp", Path: path, Owner: "0:0", Mode: "0400"}
-	if err := WriteRender(context.Background(), testFixture(), rt, req); err != nil {
+	if err := WriteRender(context.Background(), testFixture(), hostRoot(t), rt, req); err != nil {
 		t.Fatalf("WriteRender dotenv: %v", err)
 	}
 	got, _ := os.ReadFile(path)
@@ -93,7 +106,7 @@ func TestWriteRenderEnvdir(t *testing.T) {
 	dir, req := tmpfsTestDir(t)
 	root := filepath.Join(dir, "envdir")
 	rt := RenderTarget{Kind: RenderEnvdir, Source: "webapp", Path: root, Owner: "1000:1000", Mode: "0400"}
-	if err := WriteRender(context.Background(), testFixture(), rt, req); err != nil {
+	if err := WriteRender(context.Background(), testFixture(), hostRoot(t), rt, req); err != nil {
 		t.Fatalf("WriteRender envdir: %v", err)
 	}
 	for k, v := range map[string]string{

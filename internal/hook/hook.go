@@ -47,8 +47,8 @@
 //     the host. The hook is in the right namespace already.
 //   - A symlink in the image is never followed from "/". The kernel would resolve
 //     an absolute one, such as Debian's /var/run -> /run, from the host's root,
-//     and the host's /run is a tmpfs that passes the tmpfs check. openDirInRoot
-//     resolves every link inside the container's root.
+//     and the host's /run is a tmpfs that passes the tmpfs check.
+//     wire.WriteTmpfsFileInRoot resolves every link inside the container's root.
 //
 // An earlier stage fails closed: at createRuntime the container's tmpfs is not
 // there yet, so the destination is the rootfs on disk and the tmpfs check refuses
@@ -198,12 +198,12 @@ func WriteFilesUnderRoot(b *wire.Bundle, root, manifestPath string, requireTmpfs
 	}
 	defer unix.Close(rootfd)
 	for _, f := range b.Files {
-		if err := writeInRoot(rootfd, f.Path, f.Owner, f.Mode, requireTmpfs, f.Data); err != nil {
+		if err := wire.WriteBytesInRoot(rootfd, f.Path, f.Owner, f.Mode, requireTmpfs, f.Data); err != nil {
 			return fmt.Errorf("hook: write file %q: %w", f.Path, err)
 		}
 	}
 	if len(b.Manifest) > 0 {
-		if err := writeInRoot(rootfd, manifestPath, "0:0", "0444", requireTmpfs, b.Manifest); err != nil {
+		if err := wire.WriteBytesInRoot(rootfd, manifestPath, "0:0", "0444", requireTmpfs, b.Manifest); err != nil {
 			return fmt.Errorf("hook: write manifest: %w", err)
 		}
 	}
@@ -229,69 +229,6 @@ func openRoot(root string) (int, error) {
 	if st.Dev == host.Dev && st.Ino == host.Ino {
 		unix.Close(fd)
 		return -1, fmt.Errorf("hook: the container root %q is the host's own root, refusing to write there", root)
-	}
-	return fd, nil
-}
-
-// writeInRoot writes one file at path as the container will see it. The folder is
-// opened once, inside the root, and everything after goes through that handle.
-func writeInRoot(rootfd int, path, owner, mode string, requireTmpfs bool, data []byte) error {
-	path = filepath.Join("/", path)
-	dirfd, err := openDirInRoot(rootfd, filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer unix.Close(dirfd)
-	_, err = wire.WriteTmpfsFileAt(dirfd, path, owner, mode, requireTmpfs, func(w io.Writer) (int64, error) {
-		n, werr := w.Write(data)
-		return int64(n), werr
-	})
-	return err
-}
-
-// openDirInRoot opens the absolute, clean path dir inside rootfd and creates what
-// is missing of it. The kernel does the resolving, with rootfd as "/" for every
-// absolute link and every "..", so another process that swaps a folder for a link
-// meanwhile gains nothing. Needs Linux 5.6. An older kernel, or a link that leads
-// nowhere, is an error and nothing is written.
-func openDirInRoot(rootfd int, dir string) (int, error) {
-	fd, err := openat2InRoot(rootfd, dir)
-	if !errors.Is(err, unix.ENOENT) || dir == "/" {
-		return fd, err
-	}
-	parent, err := openDirInRoot(rootfd, filepath.Dir(dir))
-	if err != nil {
-		return -1, err
-	}
-	defer unix.Close(parent)
-	// mkdirat does not follow a link at the last part, so it creates inside parent
-	// or not at all.
-	if err := unix.Mkdirat(parent, filepath.Base(dir), 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
-		return -1, fmt.Errorf("create %q in the container: %w", dir, err)
-	}
-	return openat2InRoot(rootfd, dir)
-}
-
-func openat2InRoot(rootfd int, dir string) (int, error) {
-	how := unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
-	}
-	// The kernel answers EAGAIN when a rename elsewhere on the host crosses a ".."
-	// it is resolving, and asks to be called again.
-	var fd int
-	var err error
-	for range 32 {
-		fd, err = unix.Openat2(rootfd, dir, &how)
-		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	switch {
-	case errors.Is(err, unix.ENOSYS):
-		return -1, fmt.Errorf("resolve %q in the container: the kernel has no openat2, berm-hook needs Linux 5.6 or newer: %w", dir, err)
-	case err != nil:
-		return -1, fmt.Errorf("resolve %q in the container: %w", dir, err)
 	}
 	return fd, nil
 }

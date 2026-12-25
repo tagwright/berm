@@ -54,15 +54,15 @@ func WriteTmpfsFile(path, owner, mode string, requireTmpfs bool, produce func(io
 		return 0, fmt.Errorf("wire: open parent dir for %q: %w", path, err)
 	}
 	defer unix.Close(fd)
-	return WriteTmpfsFileAt(fd, path, owner, mode, requireTmpfs, produce)
+	return writeTmpfsFileAt(fd, path, owner, mode, requireTmpfs, produce)
 }
 
-// WriteTmpfsFileAt is WriteTmpfsFile for a caller that already holds the
+// writeTmpfsFileAt is WriteTmpfsFile for a caller that already holds the
 // destination directory open as dirfd. The tmpfs check, the temp file and the
 // rename all go through that one descriptor, so nothing that changes on the way
 // to the directory can move the secret elsewhere. Only the last part of path is
 // used for the write. The rest is for the error text.
-func WriteTmpfsFileAt(dirfd int, path, owner, mode string, requireTmpfs bool, produce func(io.Writer) (int64, error)) (int64, error) {
+func writeTmpfsFileAt(dirfd int, path, owner, mode string, requireTmpfs bool, produce func(io.Writer) (int64, error)) (int64, error) {
 	uid, gid, err := parseOwner(owner)
 	if err != nil {
 		return 0, err
@@ -114,6 +114,79 @@ func WriteTmpfsFileAt(dirfd int, path, owner, mode string, requireTmpfs bool, pr
 	}
 	published = true
 	return n, nil
+}
+
+// WriteTmpfsFileInRoot is WriteTmpfsFile for a folder tree that others can write
+// in: a container's root filesystem, or a volume an app shares with berm. path is
+// taken as if rootfd were "/", and no link in the tree leads out of it. The folder
+// is opened once, inside the root, and everything after goes through that handle.
+func WriteTmpfsFileInRoot(rootfd int, path, owner, mode string, requireTmpfs bool, produce func(io.Writer) (int64, error)) (int64, error) {
+	path = filepath.Join("/", path)
+	dirfd, err := openDirInRoot(rootfd, filepath.Dir(path))
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(dirfd)
+	return writeTmpfsFileAt(dirfd, path, owner, mode, requireTmpfs, produce)
+}
+
+// openDirInRoot opens the absolute, clean path dir inside rootfd and creates what
+// is missing of it. The kernel does the resolving, with rootfd as "/" for every
+// absolute link and every "..", so another process that swaps a folder for a link
+// meanwhile gains nothing. Needs Linux 5.6, except for the root itself. An older
+// kernel, or a link that leads nowhere, is an error and nothing is written.
+func openDirInRoot(rootfd int, dir string) (int, error) {
+	if dir == "/" {
+		return unix.Openat(rootfd, ".", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	}
+	fd, err := openat2InRoot(rootfd, dir)
+	if !errors.Is(err, unix.ENOENT) {
+		return fd, err
+	}
+	parent, err := openDirInRoot(rootfd, filepath.Dir(dir))
+	if err != nil {
+		return -1, err
+	}
+	defer unix.Close(parent)
+	// mkdirat does not follow a link at the last part, so it creates inside parent
+	// or not at all.
+	if err := unix.Mkdirat(parent, filepath.Base(dir), uint32(dirMode)); err != nil && !errors.Is(err, unix.EEXIST) {
+		return -1, fmt.Errorf("wire: create %q in the container: %w", dir, err)
+	}
+	return openat2InRoot(rootfd, dir)
+}
+
+func openat2InRoot(rootfd int, dir string) (int, error) {
+	how := unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+	}
+	// The kernel answers EAGAIN when a rename elsewhere on the host crosses a ".."
+	// it is resolving, and asks to be called again.
+	var fd int
+	var err error
+	for range 32 {
+		fd, err = unix.Openat2(rootfd, dir, &how)
+		if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, unix.ENOSYS):
+		return -1, fmt.Errorf("wire: resolve %q in the container: the kernel has no openat2, berm needs Linux 5.6 or newer for this path: %w", dir, err)
+	case err != nil:
+		return -1, fmt.Errorf("wire: resolve %q in the container: %w", dir, err)
+	}
+	return fd, nil
+}
+
+// WriteBytesInRoot is the byte-slice convenience over WriteTmpfsFileInRoot.
+func WriteBytesInRoot(rootfd int, path, owner, mode string, requireTmpfs bool, data []byte) error {
+	_, err := WriteTmpfsFileInRoot(rootfd, path, owner, mode, requireTmpfs, func(w io.Writer) (int64, error) {
+		n, werr := w.Write(data)
+		return int64(n), werr
+	})
+	return err
 }
 
 // WriteBytesFile is the byte-slice convenience over WriteTmpfsFile, for content
@@ -168,8 +241,9 @@ var ErrNotTmpfs = errors.New("filesystem is not tmpfs or ramfs")
 
 // checkTmpfs confirms the open directory dirfd, named dir in the error, sits on a
 // tmpfs or ramfs mount, the only backings where a secret file never touches
-// persistent disk. Any other filesystem is refused. A statfs failure is refused too: the writer fails closed rather than
-// write a secret to a filesystem it could not verify.
+// persistent disk. Any other filesystem is refused. A statfs failure is refused
+// too: the writer fails closed rather than write a secret to a filesystem it could
+// not verify.
 func checkTmpfs(dirfd int, dir string) error {
 	var st unix.Statfs_t
 	if err := unix.Fstatfs(dirfd, &st); err != nil {

@@ -39,6 +39,9 @@ func TestControlLoopVolumePushAndLedger(t *testing.T) {
 	})
 
 	volRoot := tmpfsDir(t)
+	if err := os.Mkdir(filepath.Join(volRoot, "berm-webapp"), 0o755); err != nil {
+		t.Fatal(err) // the mount of the app's volume, which berm does not make
+	}
 	d, err := New(Config{
 		Runtime:         rt,
 		Berm:            cfg,

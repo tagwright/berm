@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tagwright/berm/internal/backend"
@@ -81,6 +82,11 @@ func TestFailureClassNamesEachSentinel(t *testing.T) {
 	}
 	if got := failureClass(fmt.Errorf("something else: %s", errDetailMarker)); got != "internal" {
 		t.Errorf("failureClass(no sentinel) = %q, want internal", got)
+	}
+	// The class is all berm logs of a refused write, so a kernel without openat2 has
+	// to be told from the rest.
+	if got := failureClass(fmt.Errorf("resolve: %w", syscall.ENOSYS)); got != "kernel_too_old" {
+		t.Errorf("failureClass(ENOSYS) = %q, want kernel_too_old", got)
 	}
 	both := fmt.Errorf("%w and %w", backend.ErrDecrypt, backend.ErrNoSuchKey)
 	if got := failureClass(both); got != "decrypt_failed" {

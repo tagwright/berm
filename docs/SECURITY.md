@@ -110,6 +110,12 @@ writes through that one open folder. It never enters another mount namespace and
 never acts on the pid in the OCI state. When it can't resolve a path that way, it
 writes nothing and the container does not start.
 
+Volume mode has the same rule for the same reason. berm has every app's volume
+mounted and each app can write in its own, so an app could turn a folder there into a
+link to another app's volume. berm resolves every path inside the one volume it
+fills. A secret in a subfolder (`/run/berm/sub/name`, or `berm.envdir`) needs Linux
+5.6 or newer there too.
+
 That boundary is enforced by a separate socket. The daemon serves the hook request
 only on its hook socket, which it opens only when the operator names one with
 `--hook-socket` and which the operator binds to a host path no app container
