@@ -24,8 +24,8 @@ import (
 // report unhealthy and return a non-error nil only when fresh; the returned
 // error is what drives the command's non-zero exit.
 //
-// A standing volume delivery error (a failed decrypt, a missing key, a refused
-// target) also reports unhealthy while it stands, and so does a standing label
+// A standing delivery error (a failed decrypt, a missing key, a refused target, in
+// client and hook mode as of the container's last request) also reports unhealthy while it stands, and so does a standing label
 // or source error (a label that does not parse, a source that is not defined),
 // naming the container, service and failure class, so a container whose secrets
 // were not delivered pages through the health signal and clears when the

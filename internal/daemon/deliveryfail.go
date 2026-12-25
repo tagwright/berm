@@ -43,11 +43,15 @@ type deliveryFailure struct {
 	// clears when the error does, and a delivery failure is left to its own
 	// retry and clear.
 	label bool
+	// asked marks a request over a socket (client or hook mode) that berm could not
+	// serve. berm can't retry it, so it stands until the container asks again and
+	// is served, or goes.
+	asked bool
 }
 
-// failureStore remembers each container's last failed volume delivery, so a
-// failure that stands is alerted and logged once, retried only when its source
-// changes or the backoff passes, and published for healthz while it stands. It
+// failureStore remembers each container's last failed delivery, so a failure that
+// stands is published for healthz, and a volume delivery that failed is alerted
+// and logged once and retried only when its source changes or the backoff passes. It
 // holds names, class tokens and ciphertext hashes only, never a value. It is
 // safe for concurrent use.
 type failureStore struct {
@@ -119,6 +123,25 @@ func (s *failureStore) sync(standing map[string]deliveryFailure, live map[string
 	return added
 }
 
+// recordAsked stores a request from a client- or hook-mode container that berm
+// could not serve.
+func (s *failureStore) recordAsked(id, service, class string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.byCont[id] = deliveryFailure{service: service, class: class, at: now, asked: true}
+}
+
+// started drops a container's failure because it started again, except one from a
+// request: the container asks as it starts, so its start event can arrive after
+// the request that failed.
+func (s *failureStore) started(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.byCont[id].asked {
+		delete(s.byCont, id)
+	}
+}
+
 func (s *failureStore) clear(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,13 +182,18 @@ func (s *failureStore) delivery(id string) (deliveryFailure, bool) {
 	return f, ok && !f.label
 }
 
-// lines renders the standing failures, one sorted line each.
+// lines renders the standing failures, one sorted line each. A failed request says
+// what clears it, since mending the cause does not.
 func (s *failureStore) lines() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]string, 0, len(s.byCont))
 	for id, f := range s.byCont {
-		out = append(out, fmt.Sprintf("container=%s service=%s class=%s", id, f.service, f.class))
+		l := fmt.Sprintf("container=%s service=%s class=%s", id, f.service, f.class)
+		if f.asked {
+			l += " (once this is fixed, start the container again)"
+		}
+		out = append(out, l)
 	}
 	sort.Strings(out)
 	return out

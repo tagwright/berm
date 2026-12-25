@@ -20,6 +20,9 @@ import (
 
 	"github.com/tagwright/berm/internal/backend"
 	"github.com/tagwright/berm/internal/config"
+	"github.com/tagwright/berm/internal/delivery"
+	"github.com/tagwright/berm/internal/peerauth"
+	"github.com/tagwright/berm/internal/wire"
 )
 
 // standingFailOpener is an Opener whose decrypt always fails and whose ciphertext
@@ -222,3 +225,106 @@ func TestDeliveryFailureClearsWhenContainerGoes(t *testing.T) {
 		t.Errorf("after the container went: errs=%q err=%v, want none", errs, err)
 	}
 }
+
+// TestFailedRequestStandsUntilServed pins that in client and hook mode a request
+// berm could not serve is published for healthz. berm has nothing to retry there,
+// so with a wrong key every app failed while healthz said healthy. It stands
+// through the container's own start event, which can arrive after the request,
+// and through later passes, until the container is served or gone.
+func TestFailedRequestStandsUntilServed(t *testing.T) {
+	const cid = "cid-webapp"
+	for _, mode := range []string{"client", "hook"} {
+		t.Run(mode, func(t *testing.T) {
+			conf := map[string]string{
+				"berm.enable": "true", "berm.name": "webapp",
+				"berm.delivery": mode, "berm.file.pgpass.from": "DB_PASSWORD",
+			}
+			cfg := &config.Config{Sources: map[string]config.Source{
+				"webapp":   {File: "/nonexistent/webapp.sops.env", Format: "dotenv"},
+				"postgres": {File: "/nonexistent/postgres.sops.env", Format: "dotenv"},
+			}}
+			rt := newFakeRuntime()
+			app := runtime.Container{ID: cid, Name: "/webapp", Service: "webapp", State: "running", Labels: conf}
+			addContainer(rt, app)
+			good := newMemOpener()
+			good.set("webapp", "h1", map[string]string{"DB_PASSWORD": "v"})
+			op := &swapOpener{Opener: &standingFailOpener{hash: "h1"}}
+			auth := &stubAuth{id: &peerauth.Identity{ContainerID: cid, ServiceName: "webapp", Labels: conf}}
+			hb := filepath.Join(t.TempDir(), "hb", "heartbeat")
+			d, sock, _, _ := testDaemon(t, rt, op, cfg, auth, nil, func(d *Daemon) { d.heartbeatPath = hb })
+			ctx := context.Background()
+
+			ask := func(with map[string]string) error {
+				t.Helper()
+				var b *wire.Bundle
+				var err error
+				if mode == "hook" {
+					b, err = dialAndHook(t, d.hookSockPath, cid, with)
+				} else {
+					auth.id.Labels = with
+					b, err = dialAndFetch(t, sock)
+				}
+				if err == nil {
+					b.Destroy()
+				}
+				return err
+			}
+			check := func(when, want string) {
+				t.Helper()
+				if errs, err := ReadDeliveryErrors(hb); err != nil || strings.Join(errs, "\n") != want {
+					t.Fatalf("%s: healthz reads %q (err %v), want %q", when, errs, err, want)
+				}
+			}
+			const failed = "container=cid-webapp service=webapp class=decrypt_failed (once this is fixed, start the container again)"
+
+			// Refused, not failed: another service's source, which it may not read.
+			refused := map[string]string{}
+			for k, v := range conf {
+				refused[k] = v
+			}
+			refused["berm.file.pgpass.from"] = "postgres/DB_PASSWORD"
+			if err := ask(refused); err == nil {
+				t.Fatal("a source it may not read was served")
+			}
+			d.reconcilePass(ctx)
+			check("after a refused request", "")
+
+			fail := func() {
+				t.Helper()
+				if err := ask(conf); err == nil {
+					t.Fatal("served with a decrypt that fails")
+				}
+				check("after a failed request", failed)
+			}
+			fail()
+			d.handleEvent(ctx, runtime.Event{Type: runtime.EventStart, ID: cid})
+			d.reconcilePass(ctx)
+			check("after its own start event and a pass", failed)
+
+			op.Opener = good
+			if err := ask(conf); err != nil {
+				t.Fatalf("the good request: %v", err)
+			}
+			waitFor(t, 2*time.Second, func() bool { return len(d.fails.lines()) == 0 }, "the good request did not clear the failure")
+			d.reconcilePass(ctx)
+			check("after a good request", "")
+
+			op.Opener = &standingFailOpener{hash: "h1"}
+			fail()
+			d.handleEvent(ctx, runtime.Event{Type: runtime.EventDestroy, ID: cid})
+			d.reconcilePass(ctx)
+			check("after it was removed", "")
+
+			// Removed while the event stream was down: the listing says so.
+			fail()
+			rt.Containers = nil
+			later := d.now().Add(time.Second)
+			d.now = func() time.Time { return later }
+			d.reconcilePass(ctx)
+			check("after it left the listing", "")
+		})
+	}
+}
+
+// swapOpener lets a test mend and break the sources under a running daemon.
+type swapOpener struct{ delivery.Opener }

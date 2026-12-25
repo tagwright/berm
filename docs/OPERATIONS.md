@@ -287,12 +287,13 @@ only. None decrypts a secret or prints a value. Each takes `--config`
   `<BERM_SOURCES_ROOT>/<service>.sops.env`. The format comes from `--format`, else
   `berm.yml`, else the file extension.
 - **`berm healthz`** is the health check, and the one command here that is not
-  read-only reporting. It reads what the running daemon last published and exits 0
-  while berm can do its work. Otherwise it exits 1 and says what is wrong. It
-  takes `--heartbeat` (default `/dev/shm/berm-health/heartbeat`) and
-  `--stale-after` (default `6s`, three reconcile intervals). It opens no socket,
-  loads no config, touches no key, and decrypts nothing, so like the rest it can
-  never surface a value. See the next section.
+  read-only reporting. It reads what the running daemon last published and exits 1
+  when berm's key is missing, when berm can't see the containers or is stuck, or
+  when a container did not get its secrets. It says which. It takes `--heartbeat`
+  (default `/dev/shm/berm-health/heartbeat`) and `--stale-after` (default `6s`,
+  three reconcile intervals). It opens no socket, loads no config, touches no key,
+  and decrypts nothing, so like the rest it can never surface a value. See the next
+  section.
 - **`berm version`** prints the build version.
 
 ## Liveness and health checks
@@ -329,7 +330,7 @@ what `healthz` is for. What it can say, each line starting with
 | `berm can't read its key: PATH: REASON` | The key file is there and berm may not open it. Look at its owner and mode. |
 | `berm.yml gives no path for the age key "NAME", which a source uses` | A source names a key that `age_keys` does not list. |
 | `berm can't see your containers.` and the runtime's own error | The socket is not mounted, `BERM_RUNTIME` names the other runtime, or the runtime is down. |
-| `N standing error(s), berm cannot deliver secrets to:` | One line per container follows, with its service and failure class. |
+| `N standing error(s), berm cannot deliver secrets to:` | One line per container follows, with its service and failure class. A line that ends in `start the container again` stands until you do. |
 | `heartbeat at PATH is AGE old` or `ahead of the clock` | berm is stuck. Restart it. |
 | `no heartbeat at PATH` | berm has not finished its first pass, or it can't write there. |
 
@@ -337,7 +338,12 @@ The key is checked on every pass, in every delivery mode, whether or not an app
 has asked for a secret. berm looks whether the file is there and may be opened,
 and does not read it. When the key is back, `healthz` is healthy again within a
 few seconds, and in volume mode the delivery that failed for want of it is retried
-at once.
+at once. In client and hook mode a container that asked in the meantime is listed
+until you start it again.
+
+A key that is there but wrong can't be told from the right one without a decrypt,
+so `healthz` shows it as `class=decrypt_failed` once a container has asked for a
+secret, or in volume mode once berm has tried to fill a volume.
 
 One `berm.yml` can serve several hosts that each hold only their own key. So a key
 whose sources no container on this host uses, running or stopped, is no fault while
@@ -347,14 +353,19 @@ starts with `berm: note:`. A key that no source uses is not checked at all.
 **Failed deliveries and where they alert.** A volume delivery that fails (a
 decrypt error, a missing key or source, a refused target) is alerted and logged
 once, then left alone until its source or its key file changes, the container
-restarts, or five minutes pass, so a standing failure does not repeat every reconcile tick. The
+restarts, or five minutes pass, so a standing failure does not repeat every
+reconcile tick. In client and hook mode the container asks, so a request that
+fails is alerted each time and berm has nothing to retry. It stands until the
+container's next good request. A request that berm refuses (a source the service may
+not read, a bad label) is no failed delivery and adds nothing here. When the
+container's labels hold such an error, berm finds it in the listing and lists it. The
 daemon's alerts go to its own log, not to a paging channel, so on its own a
 failed delivery would leave the daemon looking healthy. To make it visible, the
 daemon publishes each standing failure (container, service and failure class,
 never a value) beside the heartbeat, and `berm healthz` exits nonzero and lists
 them while any stand. A container healthcheck on the daemon, and beacon's
 `health_status` watch on it, then fires, and `healthz` is healthy again once the
-delivery succeeds or the container is destroyed. No deploy file here gates an
+delivery succeeds or the container is removed. No deploy file here gates an
 app on the daemon being healthy, so an unhealthy report never blocks another
 app's start. If you add such a `depends_on` condition, one container's bad
 secret would hold that app back too.

@@ -244,8 +244,8 @@ func (d *Daemon) handleEvent(ctx context.Context, ev runtime.Event) {
 	switch ev.Type {
 	case runtime.EventStart:
 		// A start is a fresh chance (the operator may have fixed the key and
-		// restarted), so it drops any standing failure and retries at once.
-		d.fails.clear(ev.ID)
+		// restarted), so it drops a failed volume delivery and retries at once.
+		d.fails.started(ev.ID)
 		d.handleStart(ctx, ev.ID)
 	case runtime.EventStop, runtime.EventDie, runtime.EventDestroy:
 		d.tracker.cancel(ev.ID)

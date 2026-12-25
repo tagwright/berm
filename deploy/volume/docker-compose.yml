@@ -35,7 +35,8 @@ services:
     environment:
       BERM_SOURCES_ROOT: /var/lib/berm/sources
       BERM_DEFAULT_DELIVERY: volume
-    # Healthy only while berm can do its work. When it can't, this says why:
+    # Unhealthy when berm's key is missing, when berm can't see the containers, or
+    # when a container didn't get its secrets. This says which:
     #   docker compose exec berm berm healthz
     healthcheck:
       test: ["CMD", "berm", "healthz"]

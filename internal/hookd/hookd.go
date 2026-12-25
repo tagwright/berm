@@ -98,15 +98,7 @@ func NewHandler(cfg *config.Config, opener delivery.Opener, defaultDelivery deli
 // error path returns before any secret is produced except the final build, which
 // Destroys its partial bundle itself on error.
 func (h *Handler) Handle(ctx context.Context, containerID string, annotations map[string]string, now time.Time) (*wire.Bundle, error) {
-	// Reconstruct just enough of the container's identity from the presented
-	// annotations to derive the berm service name the resolver scopes against, the
-	// same derivation the peer-auth path uses on an inspected container.
-	c := runtime.Container{
-		ID:      containerID,
-		Labels:  annotations,
-		Service: composeService(annotations),
-	}
-	svc, err := peerauth.ServiceName(c)
+	svc, err := ServiceName(containerID, annotations)
 	if err != nil {
 		return nil, fmt.Errorf("hookd: identity for %s: %w", containerID, err)
 	}
@@ -144,6 +136,17 @@ func (h *Handler) Handle(ctx context.Context, containerID string, annotations ma
 		return nil, fmt.Errorf("hookd: build bundle for %s: %w", containerID, err)
 	}
 	return bundle, nil
+}
+
+// ServiceName derives the berm service name of a container from the annotations
+// the hook presented, the same derivation the peer-auth path uses on an inspected
+// container.
+func ServiceName(containerID string, annotations map[string]string) (string, error) {
+	return peerauth.ServiceName(runtime.Container{
+		ID:      containerID,
+		Labels:  annotations,
+		Service: composeService(annotations),
+	})
 }
 
 // composeService returns the compose/pod service name from the presented

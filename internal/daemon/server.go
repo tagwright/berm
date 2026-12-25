@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/tagwright/berm/internal/delivery"
+	"github.com/tagwright/berm/internal/hookd"
+	"github.com/tagwright/berm/internal/label"
 	"github.com/tagwright/berm/internal/resolve"
 	"github.com/tagwright/berm/internal/wire"
 )
@@ -297,7 +299,7 @@ func (s *server) handleFetch(ctx context.Context, conn *net.UnixConn) {
 	dplan := plan.ToDelivery()
 	bundle, err := delivery.BuildBundle(ctx, id.ServiceName, dplan, s.d.opener, s.d.now())
 	if err != nil {
-		reason := s.d.alertValidation(ctx, id.ContainerID, id.ServiceName, err)
+		reason := s.d.requestFailed(ctx, id.ContainerID, id.ServiceName, err)
 		_ = wire.WriteError(conn, reason)
 		return
 	}
@@ -337,7 +339,8 @@ func (s *server) handleHook(ctx context.Context, conn *net.UnixConn) {
 			_ = wire.WriteError(conn, "not a hook-mode berm container")
 			return
 		}
-		reason := s.d.alertValidation(ctx, cid, "", err)
+		service, _ := hookd.ServiceName(cid, annotations)
+		reason := s.d.requestFailed(ctx, cid, service, err)
 		_ = wire.WriteError(conn, reason)
 		return
 	}
@@ -348,6 +351,19 @@ func (s *server) handleHook(ctx context.Context, conn *net.UnixConn) {
 		return
 	}
 	s.recordFromBundleManifest(cid, bundle)
+}
+
+// requestFailed handles a request that got no secrets. A classified validation
+// error is a request berm refused (not entitled, a bad label), so it is alerted and
+// no more. Anything else is berm failing at its work, and also stands for
+// `berm healthz`, since with a wrong key every app fails this way and nothing else
+// would show it. It returns the reason that may go back over the wire.
+func (d *Daemon) requestFailed(ctx context.Context, containerID, service string, err error) string {
+	if _, refused := label.AsError(err); !refused {
+		d.fails.recordAsked(containerID, service, failureClass(err), d.now())
+		d.writeDeliveryErrors()
+	}
+	return d.alertValidation(ctx, containerID, service, err)
 }
 
 // recordFromBundleManifest parses the non-secret manifest the bundle carries and
