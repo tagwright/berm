@@ -70,9 +70,10 @@ services:
       # Point the client at the shared daemon socket.
       BERM_SOCK: /run/berm-sock/berm.sock
     volumes:
-      # Reach the daemon socket. A unix connect() needs write on the socket, so
-      # this is not mounted read-only.
-      - berm-sock:/run/berm-sock
+      # Reach berm's socket. Connecting works read-only, and an app that could write
+      # here could answer the other apps in berm's place. Mount the folder and not
+      # the socket itself: berm makes a new socket each time it starts.
+      - berm-sock:/run/berm-sock:ro
     # Delivered secrets land on this per-container tmpfs, never persistent disk.
     tmpfs:
       - /run/berm

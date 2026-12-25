@@ -408,7 +408,7 @@ phase_client() {
   ph rm -f "$NAME" >/dev/null 2>&1 || true
   # Mount the daemon's listen socket in; the client fetches and execs the app.
   ph run -d --name "$NAME" \
-    -v /run/berm/berm.sock:/run/berm-sock/berm.sock \
+    -v /run/berm:/run/berm-sock:ro \
     --tmpfs /run/berm \
     -e BERM_SOCK=/run/berm-sock/berm.sock \
     --label berm.enable=true --label berm.name=svca --label berm.delivery=client \
@@ -524,7 +524,7 @@ phase_client_wrong_key() {
   docker exec "$PODMAN_HOST" cp /opt/berm/age/default.key /opt/berm/right.key
   docker exec "$PODMAN_HOST" cp /opt/berm/age/wrong.key /opt/berm/age/default.key
   ph rm -f "$NAME" >/dev/null 2>&1 || true
-  ph run -d --name "$NAME" -v /run/berm/berm.sock:/run/berm-sock/berm.sock --tmpfs /run/berm \
+  ph run -d --name "$NAME" -v /run/berm:/run/berm-sock:ro --tmpfs /run/berm \
     -e BERM_SOCK=/run/berm-sock/berm.sock \
     --label berm.enable=true --label berm.name=svca --label berm.delivery=client \
     --label berm.file.a.from=SECRET_A \

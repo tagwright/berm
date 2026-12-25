@@ -85,6 +85,26 @@ to defeat PID reuse (a PID recycled to a different process resolves to a mismatc
 and fails, rather than being mistaken for the original). If the peer PID cannot be
 resolved, the daemon fails closed and authenticates nobody.
 
+**What client mode promises, and what that rests on.** A container gets the secrets
+its own labels ask for and `berm.yml` allows, and no others. They land in its memory,
+not on a disk. Four things have to be true for that:
+
+- berm runs with `pid: host`. Without it berm can't tell who is calling, and nobody
+  gets a secret.
+- Every app has the folder with berm's socket mounted read-only. `berm-client` takes
+  the files and variables it is given from whoever answers on that socket. It does not
+  check that it is berm. An app that can write in the folder could put a socket of its
+  own there. berm would still give it no secret of another app, but it could hand the
+  other apps files and variables of its choice when they start, which is enough to take
+  them over. With `:ro` it can't, unless it is `privileged` or has `SYS_ADMIN` and
+  mounts the folder anew.
+- Only you can create containers. berm reads a container's labels from the runtime, so
+  whoever can reach the runtime's socket can start one with any labels, and gets those
+  secrets.
+- You trust what runs in the container. berm knows containers, not programs. Any
+  process there that can open the socket can ask for that container's secrets, as often
+  as it likes, and what the app does with them afterwards berm can't see.
+
 **Manifest scoping.** Whatever the mechanism, the daemon resolves exactly the
 declared plan for one container and delivers exactly that. Env and pointers are
 expanded server-side, and whole-source renders are expanded into ordinary file entries

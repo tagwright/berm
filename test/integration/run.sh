@@ -234,7 +234,7 @@ EOF
 run_app() { # NAME  (labels via LBL array, env via ENVV array, tmpfs, cmd via CMD array)
   local name="$1"; shift
   local -a args=(-d --name "$name" --network none
-    -v "$SOCK_VOL":/run/berm-sock
+    -v "$SOCK_VOL":/run/berm-sock:ro
     -e "BERM_SOCK=$SOCK_IN_APP")
   local l; for l in "${LBL[@]}"; do args+=(--label "$l"); done
   local e; for e in "${ENVV[@]:-}"; do [ -n "$e" ] && args+=(-e "$e"); done
@@ -310,6 +310,8 @@ phase_client_happy() {
 # ==========================================================================
 phase_socket_folder() {
   log "CLIENT: the folder with berm's socket"
+  if dexec berm-itest-svcenv touch /run/berm-sock/x 2>/dev/null; then fail "socket folder: an app can't write in it"; else pass "socket folder: an app can't write in it"; fi
+
   local out rc NAME=berm-itest-second VOL=berm-itest-sock2
   second_berm() { # mount options, then the socket's path. berm runs on where it should not start, so it gets 10 s
     out="$(timeout 10 docker run --rm --name "$NAME" --network none \

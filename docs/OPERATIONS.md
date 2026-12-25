@@ -115,12 +115,38 @@ shared volume cannot present another container's config:
 
 The app image lifts `berm-client` out of the published image (a static binary, so
 no download and no checksum) and wraps its entrypoint. It reaches the daemon
-socket through the shared `berm-sock` volume, and points the client at it with
-`BERM_SOCK=/run/berm-sock/berm.sock`. A unix `connect()` needs write on the
-socket, so that mount is not read-only. Delivered secrets land on the app's own
-`/run/berm` tmpfs. A client-mode container whose fetch never completes within
-`BERM_CLIENT_TIMEOUT` (default 30s) surfaces a client-fetch-timeout alert naming
-the container, so a forgotten wrapper is an alert, not a container hung forever.
+socket through the shared `berm-sock` volume, and `BERM_SOCK` tells the client
+where it is:
+
+```yaml
+  example-app:
+    build: ./app
+    labels:
+      berm.enable: "true"
+      berm.delivery: "client"
+      berm.file.pgpass.from: "POSTGRES_PASSWORD"
+    environment:
+      BERM_SOCK: /run/berm-sock/berm.sock
+    volumes:
+      - berm-sock:/run/berm-sock:ro
+    tmpfs:
+      - /run/berm
+```
+
+Mount that volume `:ro` in every app. An app only connects to the socket, which
+works read-only on Docker and Podman. One that can write in the folder could answer
+the other apps in berm's place, see [SECURITY.md](SECURITY.md). berm's own mount
+stays writable. Mount the folder and not the socket itself: berm makes a new socket
+each time it starts, and an app that holds the old one can't reach it.
+
+Compose files from before 00.01.00b5 had this mount writable. They keep working. Add
+`:ro` to that line in each app and run `docker compose up -d`, which recreates those
+apps.
+
+Delivered secrets land on the app's own `/run/berm` tmpfs. A client-mode container
+whose fetch never completes within `BERM_CLIENT_TIMEOUT` (default 30s) surfaces a
+client-fetch-timeout alert naming the container, so a forgotten wrapper is an alert,
+not a container hung forever.
 
 ### Hook mode (Podman primary)
 

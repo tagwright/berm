@@ -611,6 +611,91 @@ func TestShippedComposeFilesFitHealthz(t *testing.T) {
 	}
 }
 
+// writableSocketMounts lists the lines, in a compose file or a page with one in it,
+// that mount the volume with berm's socket writable. The berm service itself needs
+// that one, so it is left out: in a page every yaml block is read like a file.
+func writableSocketMounts(t *testing.T, text string, page bool) (apps int, writable []string) {
+	t.Helper()
+	blocks := []string{text}
+	if page {
+		blocks = nil
+		for i, b := range strings.Split(text, "```") {
+			if y, ok := strings.CutPrefix(b, "yaml\n"); ok && i%2 == 1 {
+				blocks = append(blocks, y)
+			}
+		}
+	}
+	for _, b := range blocks {
+		var doc map[string]yaml.Node
+		if err := yaml.Unmarshal([]byte(b), &doc); err != nil {
+			continue // not a map, so no service
+		}
+		services := map[string]yaml.Node{}
+		if n, ok := doc["services"]; ok {
+			if err := n.Decode(&services); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			services = doc // a page shows a service on its own
+		}
+		for name, n := range services {
+			if name == "berm" || n.Kind != yaml.MappingNode {
+				continue
+			}
+			var s struct {
+				Volumes []string `yaml:"volumes"`
+			}
+			if err := n.Decode(&s); err != nil {
+				t.Errorf("can't read the volumes of %s: %v", name, err)
+			}
+			for _, v := range s.Volumes {
+				p := strings.Split(v, ":")
+				if p[0] != "berm-sock" {
+					continue
+				}
+				apps++
+				if len(p) < 3 || !slices.Contains(strings.Split(p[2], ","), "ro") {
+					writable = append(writable, name+": "+v)
+				}
+			}
+		}
+	}
+	return apps, writable
+}
+
+// TestAppsMountTheSocketReadOnly pins that every shipped compose file and every
+// example in the docs gives an app the folder with berm's socket read-only.
+func TestAppsMountTheSocketReadOnly(t *testing.T) {
+	var files []string
+	for _, p := range []string{"../../deploy/*/*.yml", "../../docs/*.md", "../../*.md", "../../deploy/*.md", "../../deploy/*/*.md"} {
+		f, err := filepath.Glob(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f...)
+	}
+	found := map[string]int{}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		apps, writable := writableSocketMounts(t, string(b), strings.HasSuffix(f, ".md"))
+		found[strings.TrimPrefix(f, "../../")] = apps
+		if len(writable) > 0 {
+			t.Errorf("%s mounts berm's socket folder writable in %q", f, writable)
+		}
+	}
+	if _, w := writableSocketMounts(t, "```yaml\n  app:\n    volumes:\n      - berm-sock:/run/berm-sock\n```\n", true); len(w) != 1 {
+		t.Errorf("a writable mount in a page gives %q, want one", w)
+	}
+	for _, f := range []string{"deploy/client/docker-compose.yml", "docs/OPERATIONS.md"} {
+		if found[f] == 0 {
+			t.Errorf("%s has no app that mounts berm's socket, so this test looked at nothing there", f)
+		}
+	}
+}
+
 // TestComposeCheckCatchesDrift breaks each shipped file the way it has been, or
 // could be, wrong and expects the check above to say so.
 func TestComposeCheckCatchesDrift(t *testing.T) {
