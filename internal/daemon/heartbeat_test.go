@@ -53,6 +53,7 @@ func TestHeartbeatRoundTripAndFreshness(t *testing.T) {
 		{"exactly at threshold", base.Add(staleAfter), true, staleAfter},
 		{"past threshold is stale", base.Add(10 * time.Second), false, 10 * time.Second},
 		{"clock moved back clamps to zero", base.Add(-3 * time.Second), true, 0},
+		{"clock set back an hour under a hung loop", base.Add(-time.Hour), false, -time.Hour},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

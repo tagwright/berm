@@ -326,7 +326,7 @@ what `healthz` is for. What it can say, each line starting with
 | `berm.yml gives no path for the age key "NAME", which a source uses` | A source names a key that `age_keys` does not list. |
 | `berm can't see your containers.` and the runtime's own error | The socket is not mounted, `BERM_RUNTIME` names the other runtime, or the runtime is down. |
 | `N standing error(s), berm cannot deliver secrets to:` | One line per container follows, with its service and failure class. |
-| `heartbeat at PATH is AGE old` | berm is stuck. Restart it. |
+| `heartbeat at PATH is AGE old` or `ahead of the clock` | berm is stuck. Restart it. |
 | `no heartbeat at PATH` | berm has not finished its first pass, or it can't write there. |
 
 The key is checked on every pass, in every delivery mode, whether or not an app

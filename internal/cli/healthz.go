@@ -76,6 +76,11 @@ func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) 
 		fmt.Fprintf(w, "berm: unhealthy: heartbeat at %s is unreadable: %v\n", path, err)
 		return fmt.Errorf("berm healthz: unreadable heartbeat")
 	}
+	if !fresh && age < 0 {
+		fmt.Fprintf(w, "berm: unhealthy: heartbeat at %s is %s ahead of the clock (threshold %s); the clock was set back and berm is stuck. Restart it\n",
+			path, (-age).Round(time.Millisecond), staleAfter)
+		return fmt.Errorf("berm healthz: heartbeat ahead of the clock")
+	}
 	if !fresh {
 		fmt.Fprintf(w, "berm: unhealthy: heartbeat at %s is %s old (threshold %s); berm is stuck. Restart it\n",
 			path, age.Round(time.Millisecond), staleAfter)

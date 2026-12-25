@@ -78,18 +78,20 @@ func ReadHeartbeat(path string) (time.Time, error) {
 // staleAfter of now, along with its age. A fresh heartbeat proves the daemon's
 // reconcile loop completed a pass recently, which is the liveness signal a bare
 // process check cannot give: a hung-but-running daemon stops beating while its
-// PID lives on. A clock that has moved backward since the write yields a
-// non-negative (clamped to zero) age rather than a spurious staleness.
+// PID lives on. A clock set back a little since the write yields an age of zero
+// rather than a spurious staleness. A beat further ahead than staleAfter is not
+// fresh: a running loop replaces it within one interval, and a hung one would read
+// healthy until the clock caught up.
 func HeartbeatFresh(path string, now time.Time, staleAfter time.Duration) (fresh bool, age time.Duration, err error) {
 	hb, err := ReadHeartbeat(path)
 	if err != nil {
 		return false, 0, err
 	}
 	age = now.Sub(hb)
-	if age < 0 {
+	if age < 0 && age >= -staleAfter {
 		age = 0
 	}
-	return age <= staleAfter, age, nil
+	return age >= 0 && age <= staleAfter, age, nil
 }
 
 // beat records one liveness heartbeat with the daemon's clock. It is called once

@@ -66,6 +66,12 @@ func TestHealthzStaleIsUnhealthy(t *testing.T) {
 	if !strings.HasPrefix(out, "berm: unhealthy") || !strings.Contains(out, "old") {
 		t.Errorf("output = %q, want an unhealthy/stale line", out)
 	}
+
+	// A hung berm under a clock that was set back an hour.
+	buf.Reset()
+	if err := Healthz(&buf, path, healthzStaleAfter, base.Add(-time.Hour)); err == nil || !strings.Contains(buf.String(), "is 1h0m0s ahead of the clock") {
+		t.Errorf("a beat an hour ahead: %q (err %v), want unhealthy", buf.String(), err)
+	}
 }
 
 // TestHealthzMissingIsUnhealthy pins that a missing heartbeat (daemon down or
