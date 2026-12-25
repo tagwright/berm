@@ -163,11 +163,7 @@ func (d *Daemon) clearIfDelivered(id string, plan delivery.Plan, manifestPath st
 	if err != nil {
 		return
 	}
-	data, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return
-	}
-	got, err := delivery.ParseManifest(data)
+	got, err := delivery.ReadManifest(manifestPath)
 	if err != nil || !slices.Equal(got.Files, want.Files) || !slices.Equal(got.Renders, want.Renders) {
 		return
 	}

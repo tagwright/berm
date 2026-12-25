@@ -283,3 +283,39 @@ func TestApplyVolumeNeedsTheMount(t *testing.T) {
 		t.Error("berm made the folder")
 	}
 }
+
+// TestReadManifestTakesOnlyAManifest pins that what an app puts in the manifest's
+// place is neither followed nor read without end.
+func TestReadManifestTakesOnlyAManifest(t *testing.T) {
+	const good = `{"version":1}`
+	dir := t.TempDir()
+	file := func(name, body string, size int64) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if size > 0 {
+			if err := os.Truncate(p, size); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p
+	}
+	real := file("real", good, 0)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadManifest(real); err != nil {
+		t.Errorf("a manifest was refused: %v", err)
+	}
+	for what, p := range map[string]string{
+		"a link to a manifest": link,
+		"a file of 1 TB":       file("big", good, 1<<40),
+		"a folder":             dir,
+	} {
+		if _, err := ReadManifest(p); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v, want a refusal", what, err)
+		}
+	}
+}

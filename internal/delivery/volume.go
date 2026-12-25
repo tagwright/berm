@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,15 +180,36 @@ func rebaseIntoVolume(containerPath string) (string, error) {
 // until it returns true. The manifest carries names, paths, and ciphertext
 // hashes, never a secret value, so reading it here leaks nothing.
 func ManifestReady(path string) (bool, error) {
-	data, err := os.ReadFile(path)
+	_, err := ReadManifest(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
+	return err == nil, err
+}
+
+// maxManifest is the most ReadManifest takes in. An entry is a few hundred bytes.
+const maxManifest = 1 << 20
+
+// ReadManifest reads the manifest at path in an app's volume. The app can put
+// anything there, so a link is not followed, a pipe or a device is refused, and no
+// more than maxManifest is read. berm would hang or run out of memory otherwise, for
+// every app.
+func ReadManifest(path string) (*Manifest, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return false, fmt.Errorf("delivery: read manifest for ready check: %w", err)
+		return nil, fmt.Errorf("delivery: read manifest: %w", err)
 	}
-	if _, err := ParseManifest(data); err != nil {
-		return false, err
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("delivery: read manifest: %w", err)
 	}
-	return true, nil
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("delivery: %q is not a manifest", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxManifest))
+	if err != nil {
+		return nil, fmt.Errorf("delivery: read manifest: %w", err)
+	}
+	return ParseManifest(data)
 }

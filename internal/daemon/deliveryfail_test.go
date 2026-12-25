@@ -6,12 +6,14 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -328,3 +330,41 @@ func TestFailedRequestStandsUntilServed(t *testing.T) {
 
 // swapOpener lets a test mend and break the sources under a running daemon.
 type swapOpener struct{ delivery.Opener }
+
+// TestPlantedManifestDoesNotHoldUpBerm pins that an app whose delivery failed can't
+// stop berm for every other app with what it puts in the manifest's place. berm
+// reads that file to see whether another container has filled the volume since.
+func TestPlantedManifestDoesNotHoldUpBerm(t *testing.T) {
+	for name, plant := range map[string]func(path string) error{
+		"a pipe":           func(p string) error { return syscall.Mkfifo(p, 0o644) },
+		"a link to a pipe": func(p string) error { return errors.Join(syscall.Mkfifo(p+"2", 0o644), os.Symlink("manifest2", p)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFailFixture(t)
+			if err := f.d.reconcileVolumes(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(f.mount, "manifest")
+			if err := plant(path); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				f.d.reconcilePass(context.Background())
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("berm waits for the app's pipe")
+				if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+					w.Close() // lets the reader go, so the test can end
+				}
+				<-done
+			}
+			if len(f.d.fails.lines()) != 1 {
+				t.Errorf("standing failures = %q, want the one of webapp", f.d.fails.lines())
+			}
+		})
+	}
+}
