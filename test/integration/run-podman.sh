@@ -11,6 +11,10 @@
 # berm daemon, the OCI hook, and the app containers all run INSIDE that Podman.
 # There is no dependency on a Podman install on the host running this harness.
 #
+# Every phase runs on each image in PODMAN_IMAGES. The two differ where the hook is
+# concerned: crun up to 1.30 hands a createContainer hook pid 0, and crun 1.31 the
+# pid as the container sees it.
+#
 # It proves, live, against a real Podman socket and real crun-created containers:
 #
 #   1. HOOK mode end to end. The berm-hook OCI hook is installed via Podman's
@@ -29,7 +33,13 @@
 #      event) both work under Podman.
 #   4. Compose/pod identity. A container identified only by a compose SERVICE
 #      label (no berm.name) resolves to the matching source under Podman.
-#   5. Rootless observations. A best-effort rootless-Podman hook probe records
+#   5. The image cannot send a secret to the host. An image whose /var/run links to
+#      /run, as Debian ships it, gets its secret inside the container and the host's
+#      own /run stays clean.
+#   6. The shipped example. deploy/hook/podman-compose.yml is started as it is, with
+#      only berm's image swapped: its example app runs on its secret, and `berm
+#      healthz` tells the truth with the key in place, moved away, put back and wrong.
+#   7. Rootless observations. A best-effort rootless-Podman hook probe records
 #      what does and does not hold without privilege (the architecture's flagged
 #      rootless-hook item), documented honestly rather than asserted green.
 #
@@ -37,9 +47,11 @@
 # images, volumes; and every Podman object created inside the nested Podman) and
 # torn down in a trap that runs on success, failure, or interrupt. There is no
 # host Go toolchain requirement: all Go builds run in golang:1.26. Host sops is
-# used only to ENCRYPT the throwaway fixtures; the daemon does all decryption.
+# used only to ENCRYPT the throwaway fixtures; the daemon does all decryption. The
+# nested Podman needs the network for podman-compose and the example app's image.
 #
 # Run:  bash test/integration/run-podman.sh [--keep]
+#       PODMAN_IMAGES="quay.io/podman/stable:latest" bash test/integration/run-podman.sh
 #   --keep   skip cleanup at the end (to debug a failure by hand)
 
 set -uo pipefail
@@ -49,6 +61,8 @@ set -uo pipefail
 ITEST="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$ITEST/../.." && pwd)"
 
+# The first has crun 1.28, the second crun 1.31 or newer.
+PODMAN_IMAGES="${PODMAN_IMAGES:-quay.io/podman/stable:v5.8.4 quay.io/podman/stable:v6.2.1}"
 PODMAN_HOST=berm-itest-podman          # the podman-in-docker container
 IMG=berm-itest-podimg:latest           # berm daemon image
 APPIMG=berm-itest-podapp:latest        # app image (probe + berm-client on alpine)
@@ -81,8 +95,9 @@ PASS=0
 FAIL=0
 declare -a FAILED_NAMES=()
 
-pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$1"; }
-fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); printf 'FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
+ON=""                                  # the Podman version the phases run on
+pass() { PASS=$((PASS + 1)); printf 'PASS  [%s] %s\n' "$ON" "$1"; }
+fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("[$ON] $1"); printf 'FAIL  [%s] %s\n' "$ON" "$1"; [ -n "${2:-}" ] && printf '        %s\n' "$2"; }
 info() { printf 'NOTE  %s\n' "$1"; }
 assert_eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1" "expected [$2] got [$3]"; fi; }
 assert_contains() { if printf '%s' "$2" | grep -qF -- "$3"; then pass "$1"; else fail "$1" "missing [$3]"; fi; }
@@ -167,12 +182,16 @@ COPY probe /usr/local/bin/probe
 ENTRYPOINT []
 EOF
   docker build -t "$APPIMG" -f "$OUT/Dockerfile.app" "$OUT" || { echo "app image build failed"; exit 1; }
+}
 
+setup_fixtures() {
   log "SETUP: age key + encrypted fixture sources"
   "$OUT/age-keygen" -o "$KEYS/default.key" 2>"$KEYS/.keygen.err" || { cat "$KEYS/.keygen.err"; echo "age-keygen failed"; exit 1; }
   RECIP="$(grep -oE 'age1[0-9a-z]+' "$KEYS/default.key" | head -1)"
   [ -n "$RECIP" ] || { echo "no age recipient parsed"; exit 1; }
   echo "age recipient: $RECIP"
+  # A key that is there and opens nothing.
+  "$OUT/age-keygen" -o "$KEYS/wrong.key" 2>/dev/null || { echo "age-keygen failed"; exit 1; }
 
   enc_dotenv() { # name  KEY=VAL[,KEY=VAL...]
     local name="$1"; shift
@@ -191,25 +210,33 @@ EOF
 
 # --- setup: stand up nested Podman, install hook, load images --------------
 
-setup_podman() {
-  log "SETUP: nested Podman ($PODMAN_HOST)"
+setup_podman() { # image
+  log "SETUP: nested Podman ($PODMAN_HOST, $1)"
   docker rm -f "$PODMAN_HOST" >/dev/null 2>&1 || true
-  docker run -d --name "$PODMAN_HOST" --privileged \
-    quay.io/podman/stable:latest sleep infinity >/dev/null || { echo "PiD start failed"; exit 1; }
+  # /run is a tmpfs, as on a real host. A secret that strays there passes the hook's
+  # tmpfs check, so without it the phase on links in the image would prove nothing.
+  docker run -d --name "$PODMAN_HOST" --privileged --tmpfs /run \
+    "$1" sleep infinity >/dev/null || { echo "PiD start failed"; exit 1; }
 
   local i
   for i in $(seq 1 30); do docker exec "$PODMAN_HOST" podman version >/dev/null 2>&1 && break; sleep 1; done
-  echo "podman: $(ph version --format '{{.Server.Version}}')  crun: $(docker exec "$PODMAN_HOST" crun --version 2>/dev/null | head -1)"
+  ON="podman $(ph version --format '{{.Server.Version}}')"
+  echo "$ON  crun: $(docker exec "$PODMAN_HOST" crun --version 2>/dev/null | head -1)"
 
   log "SETUP: configure hooks_dir + install berm-hook + hook definition"
   # On current Podman the built-in hooks_dir default does not reliably include
   # /etc/containers/oci/hooks.d, so set it explicitly (documented in
   # deploy/hook/README.md).
   docker exec "$PODMAN_HOST" mkdir -p /etc/containers /etc/containers/oci/hooks.d /run/berm /run/berm-hook /run/podman /opt/berm
-  # k8s-file log driver so `podman logs` is readable in this nested env (the
-  # default journald driver has no journal to read here). This is a harness-only
+  # The image turns cgroups off in containers.conf, or since 6.2.1 in a drop-in, and
+  # the daemon needs them for --pid host, so both are replaced. The log driver is
+  # k8s-file so `podman logs` is readable in this nested env (the default journald
+  # driver has no journal to read here). It goes in a drop-in, since from Podman 6
+  # the vendor's own drop-in beats containers.conf. All of this is a harness-only
   # concern, not a berm requirement.
-  docker exec "$PODMAN_HOST" bash -c 'printf "[containers]\nlog_driver = \"k8s-file\"\n\n[engine]\nhooks_dir = [\"/etc/containers/oci/hooks.d\"]\n" > /etc/containers/containers.conf'
+  docker exec "$PODMAN_HOST" bash -c 'mkdir -p /etc/containers/containers.conf.d && rm -f /etc/containers/containers.conf.d/*.conf
+    printf "[engine]\nhooks_dir = [\"/etc/containers/oci/hooks.d\"]\n" > /etc/containers/containers.conf
+    printf "[containers]\nlog_driver = \"k8s-file\"\n" > /etc/containers/containers.conf.d/99-berm-itest.conf'
   docker cp "$OUT/berm-hook" "$PODMAN_HOST":/usr/local/bin/berm-hook
   docker exec "$PODMAN_HOST" chmod 0755 /usr/local/bin/berm-hook
   # Ship the REAL hook definition from the repo (createContainer stage).
@@ -465,7 +492,55 @@ phase_compose_identity() {
 }
 
 # ==========================================================================
-# PHASE 6: Rootless-Podman hook probe (best-effort, documented honestly)
+# PHASE 6: an image with a link that would lead to the host
+# ==========================================================================
+phase_image_link() {
+  log "HOOK: an image whose /var/run links to /run"
+  local NAME=berm-itest-link LINKIMG=berm-itest-linkapp:latest strays
+  assert_eq "image link: the host's /run is a tmpfs, so only the hook keeps a secret out" "tmpfs" "$(docker exec "$PODMAN_HOST" stat -f -c %T /run)"
+  ph rm -f "$NAME" berm-itest-mklink >/dev/null 2>&1 || true
+  ph run --name berm-itest-mklink "$APPIMG" sh -c 'rm -rf /var/run && ln -s /run /var/run' >/dev/null 2>&1
+  ph commit -q berm-itest-mklink "$LINKIMG" >/dev/null 2>&1 || { fail "image link: build the image"; return; }
+  ph rm -f berm-itest-mklink >/dev/null 2>&1
+  ph run -d --name "$NAME" --tmpfs /run/berm --tmpfs /var/run/app \
+    --annotation berm.enable=true --annotation berm.name=svcenv --annotation berm.delivery=hook \
+    --annotation berm.file.tok.from=FILEVAL --annotation berm.file.tok.path=/var/run/app/tok \
+    "$LINKIMG" probe hold >/dev/null 2>"$OUT/link.err"
+  assert_eq "image link: the app has its secret where it asked for it" "$(sha_of "$V_FILEVAL")" "$(ph exec "$NAME" probe sha256 /var/run/app/tok 2>/dev/null)"
+  # Every place in memory on the host, by content and by name.
+  strays="$(docker exec "$PODMAN_HOST" sh -c 'grep -rlF -D skip -- "$1" /run /dev/shm /tmp 2>/dev/null; ls -d /run/app /run/berm/tok /run/berm/manifest 2>/dev/null' sh "$V_FILEVAL")"
+  assert_eq "image link: nothing of it is on the host" "" "$strays"
+  ph rm -f "$NAME" >/dev/null 2>&1 || true
+  docker exec "$PODMAN_HOST" rm -rf /run/app
+}
+
+# ==========================================================================
+# PHASE 7: CLIENT mode with a wrong key. The app's fetch fails as it starts, and
+# its start event reaches the daemon at about the same time.
+# ==========================================================================
+phase_client_wrong_key() {
+  log "HEALTH: client mode with a wrong key"
+  local NAME=berm-itest-wrongkey i
+  docker exec "$PODMAN_HOST" cp /opt/berm/age/default.key /opt/berm/right.key
+  docker exec "$PODMAN_HOST" cp /opt/berm/age/wrong.key /opt/berm/age/default.key
+  ph rm -f "$NAME" >/dev/null 2>&1 || true
+  ph run -d --name "$NAME" -v /run/berm/berm.sock:/run/berm-sock/berm.sock --tmpfs /run/berm \
+    -e BERM_SOCK=/run/berm-sock/berm.sock \
+    --label berm.enable=true --label berm.name=svca --label berm.delivery=client \
+    --label berm.file.a.from=SECRET_A \
+    "$APPIMG" berm-client exec -- probe hold >/dev/null 2>&1
+  assert_healthz "client, wrong key: healthz names the app" 1 "service=svca class=decrypt_failed" ph exec "$DAEMON" berm healthz
+  sleep 3 # the start event and a pass are behind us
+  assert_healthz "client, wrong key: and goes on saying so" 1 "service=svca class=decrypt_failed" ph exec "$DAEMON" berm healthz
+  docker exec "$PODMAN_HOST" mv /opt/berm/right.key /opt/berm/age/default.key
+  ph start "$NAME" >/dev/null 2>&1
+  assert_healthz "client, right key: healthy once the app is started again" 0 "berm: healthy" ph exec "$DAEMON" berm healthz
+  assert_eq "client, right key: the app has its secret" "$(sha_of "$V_SECRET_A")" "$(ph exec "$NAME" probe sha256 /run/berm/a 2>/dev/null)"
+  ph rm -f "$NAME" >/dev/null 2>&1 || true
+}
+
+# ==========================================================================
+# PHASE 8: Rootless-Podman hook probe (best-effort, documented honestly)
 # ==========================================================================
 phase_rootless() {
   log "ROOTLESS: rootless-Podman hook observations (architecture's flagged item)"
@@ -520,28 +595,33 @@ JSON
 }
 
 # ==========================================================================
-# PHASE 7: HEALTH -- `berm healthz` in deploy/hook/podman-compose.yml as shipped,
-# with only the image swapped, and in the same file without BERM_RUNTIME, which
-# is how it shipped before. The key is then moved away and put back.
+# PHASE 9: deploy/hook/podman-compose.yml as shipped, with only berm's image
+# swapped: the example app runs on its secret, and `berm healthz` is right with the
+# key in place, moved away, put back, and wrong. Then the same with what an older
+# file has: no BERM_RUNTIME, and a healthcheck that names the old heartbeat path.
 # ==========================================================================
-phase_shipped_health() {
-  log "HEALTH: deploy/hook as shipped"
+phase_shipped() {
+  log "SHIPPED: deploy/hook as shipped"
   if ! docker exec "$PODMAN_HOST" sh -c 'command -v podman-compose >/dev/null || dnf -y install podman-compose >/dev/null 2>&1'; then
-    printf 'SKIP  health hook: podman-compose not available\n'
+    fail "shipped: podman-compose is not available, so the shipped example was not run"
     return
   fi
-  ph rm -f "$DAEMON" >/dev/null 2>&1 || true
-  shipped_health "as shipped" cat
-  shipped_health "without BERM_RUNTIME" grep -v BERM_RUNTIME
+  # The shipped berm.yml knows only the example app, so the apps of the other
+  # phases would be standing errors to this berm.
+  ph rm -fa -t 0 >/dev/null 2>&1 || true
+  shipped "as shipped" cat
+  shipped "an older file" sed -e '/BERM_RUNTIME/d' -e 's#"berm", "healthz"]#"berm", "healthz", "--heartbeat", "/run/berm-health/heartbeat"]#'
 }
 
-shipped_health() { # name, then the command the compose file is passed through
-  local NAME="$1" DIR=/opt/berm-shipped C=berm-itest-h_berm_1 APP=berm-itest-hshipped
+shipped() { # name, then the command the compose file is passed through
+  local NAME="$1" DIR=/opt/berm-shipped C=berm-itest-h_berm_1 APP=berm-itest-h_example-app_1 i
+  local KEY="$DIR/secrets/age/default.key" COMPOSE=(podman-compose -p berm-itest-h -f podman-compose.yml -f override.yml)
   shift
   mkdir -p "$OUT/shipped/secrets/sources" "$OUT/shipped/secrets/age"
   "$@" < "$REPO/deploy/hook/podman-compose.yml" > "$OUT/shipped/podman-compose.yml"
   cp "$SRC/example-app.sops.env" "$OUT/shipped/secrets/sources/"
   cp "$KEYS/default.key" "$OUT/shipped/secrets/age/"
+  cp "$KEYS/wrong.key" "$OUT/shipped/"
   cat > "$OUT/shipped/berm.yml" <<'YML'
 age_keys:
   default: /run/berm/age/default.key
@@ -552,25 +632,30 @@ YML
   printf 'services:\n  berm:\n    image: %s\n' "$IMG" > "$OUT/shipped/override.yml"
   docker cp "$OUT/shipped" "$PODMAN_HOST":"$DIR"
 
-  docker exec -w "$DIR" "$PODMAN_HOST" podman-compose -p berm-itest-h -f podman-compose.yml -f override.yml up -d berm >"$OUT/shipped.log" 2>&1 \
-    || { fail "health hook, $NAME: podman-compose up" "$(tail -3 "$OUT/shipped.log")"; }
-  assert_healthz "health hook, $NAME: healthz says healthy" 0 "berm: healthy" ph exec "$C" berm healthz
+  docker exec -w "$DIR" "$PODMAN_HOST" "${COMPOSE[@]}" up -d >"$OUT/shipped.log" 2>&1 \
+    || fail "shipped, $NAME: podman-compose up" "$(tail -3 "$OUT/shipped.log")"
+  assert_eq "shipped, $NAME: the example app has its secret" "$(sha_of "$V_SHIPPED")" "$(ph exec "$APP" sha256sum /run/berm/pgpass 2>/dev/null | cut -d' ' -f1)"
+  for i in $(seq 1 30); do ph logs "$APP" 2>&1 | grep -q "init process complete" && break; sleep 1; done
+  assert_contains "shipped, $NAME: and postgres takes it and comes up" "$(ph logs "$APP" 2>&1)" "init process complete"
+  assert_healthz "shipped, $NAME: healthz says healthy" 0 "berm: healthy" ph exec "$C" berm healthz
   # The healthcheck in the file, run once. Podman's own timer needs systemd, which
   # is not in this nested host.
-  assert_healthz "health hook, $NAME: the shipped healthcheck passes" 0 "" ph healthcheck run "$C"
-  # Healthy has to mean that the hook delivers.
-  ph run -d --name "$APP" --tmpfs /run/berm \
-    --annotation berm.enable=true --annotation berm.name=example-app \
-    --annotation berm.delivery=hook --annotation berm.file.pgpass.from=POSTGRES_PASSWORD \
-    "$APPIMG" probe hold >/dev/null 2>&1
-  assert_eq "health hook, $NAME: and an app has its secret" "$(sha_of "$V_SHIPPED")" "$(ph exec "$APP" probe sha256 /run/berm/pgpass 2>/dev/null)"
+  assert_healthz "shipped, $NAME: the healthcheck in the file passes" 0 "" ph healthcheck run "$C"
 
-  docker exec "$PODMAN_HOST" mv "$DIR/secrets/age/default.key" "$DIR/key.away"
-  assert_healthz "health hook, $NAME: key moved away" 1 "berm: unhealthy: berm's key is missing: /run/berm/age/default.key" ph exec "$C" berm healthz
-  docker exec "$PODMAN_HOST" mv "$DIR/key.away" "$DIR/secrets/age/default.key"
-  assert_healthz "health hook, $NAME: key put back" 0 "berm: healthy" ph exec "$C" berm healthz
+  docker exec "$PODMAN_HOST" mv "$KEY" "$DIR/key.away"
+  assert_healthz "shipped, $NAME: key moved away" 1 "berm: unhealthy: berm's key is missing: /run/berm/age/default.key" ph exec "$C" berm healthz
+  docker exec "$PODMAN_HOST" mv "$DIR/key.away" "$KEY"
+  assert_healthz "shipped, $NAME: key put back" 0 "berm: healthy" ph exec "$C" berm healthz
 
-  ph rm -f "$APP" "$C" >/dev/null 2>&1 || true
+  docker exec "$PODMAN_HOST" cp "$KEY" "$DIR/key.right"
+  docker exec "$PODMAN_HOST" cp "$DIR/wrong.key" "$KEY"
+  ph restart -t 1 "$APP" >/dev/null 2>&1
+  assert_healthz "shipped, $NAME: a wrong key, once the app has asked" 1 "service=example-app class=decrypt_failed" ph exec "$C" berm healthz
+  docker exec "$PODMAN_HOST" mv "$DIR/key.right" "$KEY"
+  ph start "$APP" >/dev/null 2>&1
+  assert_healthz "shipped, $NAME: the right key, once the app is started again" 0 "berm: healthy" ph exec "$C" berm healthz
+
+  ph rm -f -t 1 "$APP" "$C" >/dev/null 2>&1 || true
   docker exec "$PODMAN_HOST" rm -rf "$DIR"
   rm -rf "$OUT/shipped" "$OUT/shipped.log"
 }
@@ -596,14 +681,20 @@ assert_healthz() { # desc expected-rc needle command...
 
 main() {
   setup_build
-  setup_podman
-  phase_hook_happy
-  phase_hook_env_refused
-  phase_client
-  phase_volume
-  phase_compose_identity
-  phase_rootless
-  phase_shipped_health
+  setup_fixtures
+  local image
+  for image in $PODMAN_IMAGES; do
+    setup_podman "$image"
+    phase_hook_happy
+    phase_hook_env_refused
+    phase_client
+    phase_volume
+    phase_compose_identity
+    phase_image_link
+    phase_client_wrong_key
+    phase_rootless
+    phase_shipped
+  done
 
   log "RESULT"
   printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

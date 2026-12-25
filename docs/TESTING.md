@@ -13,6 +13,7 @@ is unproven, honestly.
 | Client mode, file + env + binary delivery on Docker | proven live | Docker harness |
 | Volume mode + turnkey compose convergence on Docker | proven live | Docker harness |
 | Hook mode end to end (createContainer, own mount ns, before PID 1) on Podman | proven live | nested-Podman harness |
+| A link in the image cannot send a secret to the host | proven live, and L1 with a swap under way | nested-Podman harness, `internal/hook/hook_test.go` |
 | Client and volume modes on Podman | proven live | nested-Podman harness |
 | Peer-auth isolation, adversarial, both runtimes | proven live | both harnesses |
 | No-store / no-log / no-plaintext-on-disk, age key never in an app | proven live | both harnesses |
@@ -20,7 +21,7 @@ is unproven, honestly.
 | Rotation staleness (`berm stale` drift) | proven live | Docker harness |
 | Runtime fault surfacing (Watch / List / Inspect) via the run seam | proven (L2, fault injection) | `internal/daemon/runtime_faults_test.go` |
 | Socket trust models stay distinct (hook request refused on the client socket) | proven (L3 guard with negative fixture, and L2 via the run seam) | `internal/daemon/trustmodel_guard_test.go` |
-| Hook delivery over the separate hook socket on Podman | harness updated, not yet re-run live | nested-Podman harness |
+| Hook delivery over the separate hook socket on Podman | proven live | nested-Podman harness |
 | Volume name confined to the volume mount root (`berm.volume`, and the `berm-<service>` default) | proven (L1 parse, L2 start event and reconcile) | `internal/daemon/volumename_test.go` |
 | Injection failures log and alert a class, never the error chain or sops stderr | proven (L1 backend exec, L2 fetch path) | `internal/daemon/errclass_test.go` |
 | Rootless Podman, daemon + hook end to end | unproven | needs a real rootless Podman host |
@@ -213,15 +214,18 @@ for Podman's own nested runtime), loads the berm image into it, installs
 container, `--pid host`), the OCI hook, and the app containers INSIDE that
 Podman. Every object is prefixed `berm-itest-*` and torn down on exit, with a
 final leak check. Run it (needs a live Docker socket, host `sops`, and network
-egress once to pull `quay.io/podman/stable`, `docker.io/library/busybox`, and
-build a static `age-keygen`):
+egress to pull `quay.io/podman/stable`, `docker.io/library/busybox` and
+`docker.io/library/postgres`, install `podman-compose`, and build a static
+`age-keygen`):
 
 ```
 bash test/integration/run-podman.sh
 ```
 
-Verified live against Podman 5.8.4 / crun 1.28 / cgroup v2. Most recent run: 20
-assertions, all passing, no leaks.
+It runs on two Podman images, 5.8.4 with crun 1.28 and 6.2.1 with crun 1.32, since
+crun changed the pid it hands a `createContainer` hook in 1.31. Set `PODMAN_IMAGES`
+to run it on others. Verified live on both, cgroup v2. Most recent run: 43
+assertions on each, all passing.
 
 ### Coverage: PROVEN (live, against a real Podman socket and crun-created containers)
 
@@ -233,6 +237,10 @@ Hook mode (the Podman primary), end to end:
   container's OWN mount namespace, on tmpfs, BEFORE PID 1 (PID 1's first
   instruction already sees the file), byte-exact to the known plaintext, with the
   numeric owner (uid 1000) and mode (0440). The manifest lands on the tmpfs too.
+- An image whose `/var/run` links to `/run` gets the secret it asked for under
+  `/var/run/app` inside the container, and nothing of it is in memory on the host
+  (`/run`, `/dev/shm`, `/tmp`, searched by content and by name). Without the link
+  handling the secret lands in the host's `/run`.
 - The age key never reaches the app container, and the secret plaintext exists
   ONLY on the tmpfs, never in the app's persistent rootfs (`podman export`).
 - Files only: an env declaration under hook mode is refused end to end (the
@@ -249,11 +257,17 @@ Podman runtime for the other modes:
 - Volume mode works under Podman: the daemon watches the live Podman event
   stream, populates the shared tmpfs named volume on the start event, the
   manifest appears as the ready signal, and the app reads its secret byte-exact.
-- Health: the shipped `podman-compose.yml`, with only the image swapped, and the
-  same file without `BERM_RUNTIME`, are healthy while the hook delivers, name a
-  missing key, and recover when it is back. Podman runs a healthcheck on a systemd
-  timer, which the nested host lacks, so the harness runs the shipped healthcheck
-  once by hand.
+- The shipped example: `podman-compose up -d` on the shipped `podman-compose.yml`,
+  with only berm's image swapped, starts its postgres on the secret the hook wrote.
+  `berm healthz` is healthy then, names a missing key and recovers when it is back.
+  With a wrong key it names the app once the app has asked, and is healthy again
+  when the key is right and the app was started again. The same holds for a file that
+  has no `BERM_RUNTIME` and whose healthcheck names the heartbeat path of earlier
+  releases. Podman runs a healthcheck on a systemd timer, which the nested host
+  lacks, so the harness runs the one in the file by hand.
+- A wrong key in client mode: the app's fetch fails as it starts, `berm healthz`
+  names the app and goes on doing so after its start event, and is healthy when the
+  key is right and the app was started again.
 - Compose/pod service identity: a hook-mode container with no `berm.name`,
   identified only by a `com.docker.compose.service` annotation, resolves to the
   matching source.
