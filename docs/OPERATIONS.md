@@ -104,6 +104,12 @@ shared volume cannot present another container's config:
     environment:
       BERM_SOURCES_ROOT: /var/lib/berm/sources
       BERM_DEFAULT_DELIVERY: client
+    healthcheck:
+      test: ["CMD", "berm", "healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 ```
 
@@ -274,13 +280,13 @@ only. None decrypts a secret or prints a value. Each takes `--config`
   comes from `--file`, else the `berm.yml` source entry, else the convention
   `<BERM_SOURCES_ROOT>/<service>.sops.env`. The format comes from `--format`, else
   `berm.yml`, else the file extension.
-- **`berm healthz`** is the liveness probe, and the one command here that is not
-  read-only reporting. It reads the daemon's reconcile heartbeat and exits 0 when
-  it is fresh, nonzero when it is stale or missing. It takes `--heartbeat`
-  (default `/run/berm-health/heartbeat`) and `--stale-after` (default `6s`, three
-  reconcile intervals). It also exits nonzero while any volume delivery error
-  stands. It opens no socket, loads no config, and decrypts nothing, so like the
-  rest it can never surface a value. See the next section.
+- **`berm healthz`** is the health check, and the one command here that is not
+  read-only reporting. It reads what the running daemon last published and exits 0
+  while berm can do its work. Otherwise it exits 1 and says what is wrong. It
+  takes `--heartbeat` (default `/dev/shm/berm-health/heartbeat`) and
+  `--stale-after` (default `6s`, three reconcile intervals). It opens no socket,
+  loads no config, touches no key, and decrypts nothing, so like the rest it can
+  never surface a value. See the next section.
 - **`berm version`** prints the build version.
 
 ## Liveness and health checks
@@ -292,25 +298,45 @@ report them healthy. A false liveness signal is worse than none, so the daemon
 carries a separate heartbeat that proves the reconcile loop itself is running.
 
 **The heartbeat.** The reconcile loop writes a timestamp to
-`/run/berm-health/heartbeat` after every pass (the reconcile interval is 2s by
-default). The write only happens once a pass completes, so the timestamp
-advances only while the reconcile goroutine is actually running. A pass that
-hangs (a wedged runtime socket, say) never reaches the write, so the heartbeat
-goes stale even though the process is still alive. The heartbeat holds a
-timestamp and nothing else. It is not a secret, so it lives on its own tmpfs
-mount kept well away from the socket, the age key, and any shared volume.
+`/dev/shm/berm-health/heartbeat` after every pass (the reconcile interval is 2s
+by default). The write only happens once a pass completes and could list the
+containers, so the timestamp advances only while the reconcile goroutine is
+actually running and the runtime answers. A pass that hangs (a wedged runtime
+socket, say) never reaches the write, so the heartbeat goes stale even though the
+process is still alive. The heartbeat holds a timestamp and nothing else. It is
+not a secret, so it lives well away from the socket, the age key, and any shared
+volume. `/dev/shm` is memory that Docker and Podman give every container, and it
+is writable under `read_only: true` too, so it needs no mount of its own. (Up to
+00.01.00b4 the heartbeat was in `/run/berm-health`, which needed a tmpfs mount. A
+file that still has that mount works, and you can take it out.)
 
-**The probe.** `berm healthz` reads that heartbeat and exits 0 only when it is
-fresh (younger than `--stale-after`, three reconcile intervals by default). A
-stale beat means the reconcile loop is not progressing, and a missing beat means
-the daemon is down or never started reconciling. Both exit nonzero. Because the
-daemon image is distroless and carries no shell, the healthcheck command must be
-the berm binary itself, which is exactly what `healthz` is for.
+**The probe.** `berm healthz` exits 0 only when the heartbeat is fresh (younger
+than `--stale-after`, three reconcile intervals by default) and no fault stands.
+Anything else exits 1. Because the daemon image is distroless and carries no
+shell, the healthcheck command must be the berm binary itself, which is exactly
+what `healthz` is for. What it can say, each line starting with
+`berm: unhealthy:`:
+
+| It says | What it means |
+|---|---|
+| `berm's key is missing: PATH` | An age key that a source uses is not at the path `berm.yml` gives. A note follows the path if a folder or an empty file is there. |
+| `berm can't read its key: PATH: REASON` | The key file is there and berm may not open it. Look at its owner and mode. |
+| `berm.yml gives no path for the age key "NAME", which a source uses` | A source names a key that `age_keys` does not list. |
+| `berm can't see your containers.` and the runtime's own error | The socket is not mounted, `BERM_RUNTIME` names the other runtime, or the runtime is down. |
+| `N standing error(s), berm cannot deliver secrets to:` | One line per container follows, with its service and failure class. |
+| `heartbeat at PATH is AGE old` | berm is stuck. Restart it. |
+| `no heartbeat at PATH` | berm has not finished its first pass, or it can't write there. |
+
+The key is checked on every pass, in every delivery mode, whether or not an app
+has asked for a secret. berm looks whether the file is there and may be opened,
+and does not read it. A key that no source uses is not checked. When the key is
+back, `healthz` is healthy again within a few seconds, and in volume mode the
+delivery that failed for want of it is retried at once.
 
 **Failed deliveries and where they alert.** A volume delivery that fails (a
 decrypt error, a missing key or source, a refused target) is alerted and logged
-once, then left alone until its source changes, the container restarts, or five
-minutes pass, so a standing failure does not repeat every reconcile tick. The
+once, then left alone until its source or its key file changes, the container
+restarts, or five minutes pass, so a standing failure does not repeat every reconcile tick. The
 daemon's alerts go to its own log, not to a paging channel, so on its own a
 failed delivery would leave the daemon looking healthy. To make it visible, the
 daemon publishes each standing failure (container, service and failure class,
@@ -322,20 +348,11 @@ app on the daemon being healthy, so an unhealthy report never blocks another
 app's start. If you add such a `depends_on` condition, one container's bad
 secret would hold that app back too.
 
-**Wiring it into a deployment (the gated deploy step).** Add a writable tmpfs
-mount for the heartbeat and a healthcheck that runs `berm healthz` to the daemon
-service. The tmpfs mount is required because the daemon runs with a read-only
-rootfs, and it is a dedicated top-level path so it never collides with the socket
-volume, the age-key mount, or a volume-mode shared volume in any of the three
-topologies:
+**Wiring it into a deployment.** The three compose files in
+[../deploy](../deploy) carry the healthcheck. A compose file written before they
+did needs only this in the daemon service, and nothing else changed:
 
 ```yaml
-  berm:
-    image: ghcr.io/tagwright/berm:00.01.00b4
-    # ...existing daemon config (pid, network_mode, read_only, volumes)...
-    tmpfs:
-      - /tmp
-      - /run/berm-health
     healthcheck:
       test: ["CMD", "berm", "healthz"]
       interval: 10s
@@ -345,11 +362,8 @@ topologies:
 ```
 
 `start_period` covers the daemon's first reconcile pass, so a slow start is not
-counted as unhealthy. None of the security posture changes: the added tmpfs
-mount is the only new surface, and `network_mode: none`, `read_only: true`,
-`pid: host`, and the capability drops all stay as they are. Publishing the image
-and recreating the running daemon with this stanza is a separately gated deploy
-step.
+counted as unhealthy. Without the healthcheck you can still ask by hand:
+`docker compose exec berm berm healthz`, or the same with `podman-compose`.
 
 ## Injection failure classes
 
@@ -378,7 +392,7 @@ committed `berm.yml` fields.
 | `BERM_CLIENT_TIMEOUT` | `30s` | Client-mode fetch deadline, past which the container alerts. |
 | `BERM_STALE_DIGEST` | off | Enable the scheduled rotation-drift digest. |
 | `BERM_DIGEST_SCHEDULE` | `daily` | The digest cadence. |
-| `BERM_RUNTIME` | `docker` | Which runtime to drive: `docker` or `podman`. Also decides the per-runtime default delivery when `BERM_DEFAULT_DELIVERY` is unset. |
+| `BERM_RUNTIME` | `docker` | Which runtime to drive: `docker` or `podman`. Also decides the per-runtime default delivery when `BERM_DEFAULT_DELIVERY` is unset. When this and `BERM_SOCKET` are both unset and Podman's conventional socket is mounted but Docker's is not, berm drives Podman and logs one line saying so. That does not change the default delivery. |
 | `BERM_SOCKET` | conventional path | The container-runtime socket the daemon talks to. When unset, the daemon falls back to the runtime's conventional socket (`/var/run/docker.sock` for Docker, `/run/podman/podman.sock` for Podman) rather than an empty one. |
 
 The daemon's own listen socket (what the client and hook connect to) is separate:

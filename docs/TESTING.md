@@ -156,6 +156,14 @@ Volume mode:
   bug below): `docker compose up -d` returns, the manifest waiter exits 0, and
   the gated app starts and reads its secret.
 
+Health:
+
+- The shipped client and volume compose files, with only the images swapped:
+  Docker calls berm healthy from the healthcheck in the file, and the app has its
+  secret. With the key file moved away `berm healthz` exits 1 and says
+  `berm's key is missing` with its path, and with the key back it is healthy
+  within six seconds.
+
 Security spine:
 
 - Adversarial peer-auth isolation: container A receives only its own secret and
@@ -241,6 +249,11 @@ Podman runtime for the other modes:
 - Volume mode works under Podman: the daemon watches the live Podman event
   stream, populates the shared tmpfs named volume on the start event, the
   manifest appears as the ready signal, and the app reads its secret byte-exact.
+- Health: the shipped `podman-compose.yml`, with only the image swapped, and the
+  same file without `BERM_RUNTIME`, are healthy while the hook delivers, name a
+  missing key, and recover when it is back. Podman runs a healthcheck on a systemd
+  timer, which the nested host lacks, so the harness runs the shipped healthcheck
+  once by hand.
 - Compose/pod service identity: a hook-mode container with no `berm.name`,
   identified only by a `com.docker.compose.service` annotation, resolves to the
   matching source.

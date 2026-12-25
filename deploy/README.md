@@ -30,6 +30,10 @@ binary's `berm version`.
 - **Secrets are ciphertext at rest.** The `*.sops.env` and `*.sops.bin` files
   under `BERM_SOURCES_ROOT` are age-encrypted and mounted read-only.
 
+- **`berm healthz` as the healthcheck.** It is healthy only while berm can do its
+  work, and says what is wrong when it can't, a missing key first of all. What
+  each line means is in [docs/OPERATIONS.md](../docs/OPERATIONS.md).
+
 ## Provisioning the age key with SOPS at deploy time
 
 The daemon needs the plaintext age key file at the path `berm.yml` names (the

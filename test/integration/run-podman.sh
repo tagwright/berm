@@ -67,6 +67,7 @@ V_SECRET_A="alpha-secret-CLIENT-11111111"
 V_SECRET_V="victor-secret-VOLUME-55555555"
 V_COMPOSE="compose-secret-IDENT-77777777"
 V_ENVTOKEN="envtoken-secret-EEE-44444444"
+V_SHIPPED="shipped-secret-GGG-88888888"
 
 KEEP=0
 for arg in "$@"; do
@@ -185,6 +186,7 @@ EOF
   enc_dotenv svca       "SECRET_A=$V_SECRET_A"
   enc_dotenv svcv       "SECRET_V=$V_SECRET_V"
   enc_dotenv svcompose  "COMPOSE_SECRET=$V_COMPOSE"
+  enc_dotenv example-app "POSTGRES_PASSWORD=$V_SHIPPED"
 }
 
 # --- setup: stand up nested Podman, install hook, load images --------------
@@ -517,6 +519,79 @@ JSON
   info "UNPROVEN (full rootless berm-hook -> daemon end to end): the daemon in this harness binds a ROOT-OWNED socket at /run/berm/berm.sock; a rootless hook runs as the unprivileged user and cannot connect to it. A real rootless deploy runs the daemon rootless too with a user-owned socket. Standing up a fully rootless daemon+age-key chain was out of scope for this harness. The ROOTFUL hook path is fully proven above; the rootless-specific observations are the two OBSERVED lines here."
 }
 
+# ==========================================================================
+# PHASE 7: HEALTH -- `berm healthz` in deploy/hook/podman-compose.yml as shipped,
+# with only the image swapped, and in the same file without BERM_RUNTIME, which
+# is how it shipped before. The key is then moved away and put back.
+# ==========================================================================
+phase_shipped_health() {
+  log "HEALTH: deploy/hook as shipped"
+  if ! docker exec "$PODMAN_HOST" sh -c 'command -v podman-compose >/dev/null || dnf -y install podman-compose >/dev/null 2>&1'; then
+    printf 'SKIP  health hook: podman-compose not available\n'
+    return
+  fi
+  ph rm -f "$DAEMON" >/dev/null 2>&1 || true
+  shipped_health "as shipped" cat
+  shipped_health "without BERM_RUNTIME" grep -v BERM_RUNTIME
+}
+
+shipped_health() { # name, then the command the compose file is passed through
+  local NAME="$1" DIR=/opt/berm-shipped C=berm-itest-h_berm_1 APP=berm-itest-hshipped
+  shift
+  mkdir -p "$OUT/shipped/secrets/sources" "$OUT/shipped/secrets/age"
+  "$@" < "$REPO/deploy/hook/podman-compose.yml" > "$OUT/shipped/podman-compose.yml"
+  cp "$SRC/example-app.sops.env" "$OUT/shipped/secrets/sources/"
+  cp "$KEYS/default.key" "$OUT/shipped/secrets/age/"
+  cat > "$OUT/shipped/berm.yml" <<'YML'
+age_keys:
+  default: /run/berm/age/default.key
+sources:
+  example-app:
+    file: example-app.sops.env
+YML
+  printf 'services:\n  berm:\n    image: %s\n' "$IMG" > "$OUT/shipped/override.yml"
+  docker cp "$OUT/shipped" "$PODMAN_HOST":"$DIR"
+
+  docker exec -w "$DIR" "$PODMAN_HOST" podman-compose -p berm-itest-h -f podman-compose.yml -f override.yml up -d berm >"$OUT/shipped.log" 2>&1 \
+    || { fail "health hook, $NAME: podman-compose up" "$(tail -3 "$OUT/shipped.log")"; }
+  assert_healthz "health hook, $NAME: healthz says healthy" 0 "berm: healthy" ph exec "$C" berm healthz
+  # The healthcheck in the file, run once. Podman's own timer needs systemd, which
+  # is not in this nested host.
+  assert_healthz "health hook, $NAME: the shipped healthcheck passes" 0 "" ph healthcheck run "$C"
+  # Healthy has to mean that the hook delivers.
+  ph run -d --name "$APP" --tmpfs /run/berm \
+    --annotation berm.enable=true --annotation berm.name=example-app \
+    --annotation berm.delivery=hook --annotation berm.file.pgpass.from=POSTGRES_PASSWORD \
+    "$APPIMG" probe hold >/dev/null 2>&1
+  assert_eq "health hook, $NAME: and an app has its secret" "$(sha_of "$V_SHIPPED")" "$(ph exec "$APP" probe sha256 /run/berm/pgpass 2>/dev/null)"
+
+  docker exec "$PODMAN_HOST" mv "$DIR/secrets/age/default.key" "$DIR/key.away"
+  assert_healthz "health hook, $NAME: key moved away" 1 "berm: unhealthy: berm's key is missing: /run/berm/age/default.key" ph exec "$C" berm healthz
+  docker exec "$PODMAN_HOST" mv "$DIR/key.away" "$DIR/secrets/age/default.key"
+  assert_healthz "health hook, $NAME: key put back" 0 "berm: healthy" ph exec "$C" berm healthz
+
+  ph rm -f "$APP" "$C" >/dev/null 2>&1 || true
+  docker exec "$PODMAN_HOST" rm -rf "$DIR"
+  rm -rf "$OUT/shipped" "$OUT/shipped.log"
+}
+
+# assert_healthz polls a healthz command until it exits as expected and says the
+# expected words, for the six seconds berm has to notice a change.
+assert_healthz() { # desc expected-rc needle command...
+  local desc="$1" want="$2" needle="$3" i out rc
+  shift 3
+  for i in 1 2 3 4 5 6; do
+    out="$("$@" 2>&1)"
+    rc=$?
+    if [ "$rc" = "$want" ] && printf '%s\n' "$out" | grep -qF -- "$needle"; then
+      pass "$desc: $(printf '%s' "$out" | head -1)"
+      return
+    fi
+    sleep 1
+  done
+  fail "$desc" "rc $rc: $out"
+}
+
 # --- main ------------------------------------------------------------------
 
 main() {
@@ -528,6 +603,7 @@ main() {
   phase_volume
   phase_compose_identity
   phase_rootless
+  phase_shipped_health
 
   log "RESULT"
   printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"

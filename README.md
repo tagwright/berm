@@ -84,8 +84,8 @@ mode `0400` owned by the app user is not.
 ## Both runtimes
 
 Berm talks to Docker and Podman through the same shared runtime the rest of the
-suite uses, pointed at whichever socket is mounted. Set `BERM_RUNTIME=podman` (or
-leave it unset for Docker). The per-runtime delivery default differs. The label
+suite uses, pointed at whichever socket is mounted. Set `BERM_RUNTIME=podman` for
+Podman and leave it unset for Docker. The per-runtime delivery default differs. The label
 grammar does not. The three modes and their corrected deploy recipes are in
 [docs/OPERATIONS.md](docs/OPERATIONS.md) and the runnable
 [deploy/](deploy/) examples.
@@ -197,9 +197,10 @@ Berm is built and running. The three delivery modes (client, hook, volume), the
 full label grammar, the SOPS/age backend, the peer authenticator, the CLI
 (`daemon`, `healthz`, `status`, `stale`, `validate`, `suggest`, `version`), and
 the security contract all work end to end. `berm healthz` is the daemon's
-container healthcheck: it exits nonzero when the reconcile loop has stalled and
-while any volume delivery error stands, so a failed delivery shows in the health
-signal and not only in the daemon log. What is honestly not proven yet:
+container healthcheck: it exits nonzero, and says why, when berm's key is
+missing, when the reconcile loop has stalled or can't reach the runtime, and while
+any volume delivery error stands, so a fault shows in the health signal and not
+only in the daemon log. What is honestly not proven yet:
 
 - Rootless Podman end to end. The rootful hook path is fully proven live. The
   fully-rootless daemon-plus-hook chain is not yet stood up. See

@@ -51,6 +51,7 @@ V_SECRET_V="victor-secret-VVV-55555555"
 V_DBPASS="shareddb-secret-DDD-66666666"
 V_STALE_OLD="stale-secret-OLD-88888888"
 V_STALE_NEW="stale-secret-NEW-99999999"
+V_SHIPPED="shipped-secret-GGG-77777777"
 BLOB_FILE="$SRC/.blob.plain"   # binary payload plaintext (generated)
 
 PASS=0
@@ -176,6 +177,7 @@ EOF
   enc_dotenv svcv     "SECRET_V=$V_SECRET_V"
   enc_dotenv shared-db "DB_PASSWORD=$V_DBPASS"
   enc_dotenv svcstale "ROTKEY=$V_STALE_OLD"
+  enc_dotenv example-app "POSTGRES_PASSWORD=$V_SHIPPED"
 
   # Binary source: a fixed payload with a newline and a NUL to prove byte-exact
   # whole-payload delivery of arbitrary bytes.
@@ -651,6 +653,87 @@ YML
   rm -f "$CF" "$OUT/vc.err"
 }
 
+# ==========================================================================
+# HEALTH: `berm healthz` in the compose files as they ship. Only the images are
+# swapped, by an override file, so a mount, a read-only rootfs or an environment
+# that healthz cannot live with fails here. The key is then moved away and put
+# back, as its owner would see it.
+# ==========================================================================
+phase_shipped_health() {
+  local MODE
+  for MODE in client volume; do shipped_health "$MODE"; done
+}
+
+shipped_health() { # mode
+  local MODE="$1" P="berm-itest-h$1" DIR="$OUT/shipped-$1" i health out
+  local C="$P-berm-1" APP="$P-example-app-1"
+  log "HEALTH: deploy/$MODE as shipped"
+  docker stop "$DAEMON" >/dev/null 2>&1 || true
+
+  mkdir -p "$DIR/secrets/sources" "$DIR/secrets/age"
+  cp "$REPO/deploy/$MODE/docker-compose.yml" "$DIR/"
+  cp "$SRC/example-app.sops.env" "$DIR/secrets/sources/"
+  cp "$KEYS/default.key" "$DIR/secrets/age/"
+  cat > "$DIR/berm.yml" <<'YML'
+age_keys:
+  default: /run/berm/age/default.key
+sources:
+  example-app:
+    file: example-app.sops.env
+YML
+  cat > "$DIR/override.yml" <<YML
+services:
+  berm:
+    image: $IMG
+  example-app:
+    build: !reset null
+    image: $APPIMG
+    command: ["probe","hold"]
+YML
+  if [ "$MODE" = client ]; then
+    echo '    entrypoint: ["berm-client","exec","--"]' >> "$DIR/override.yml"
+  fi
+  set -- -p "$P" -f "$DIR/docker-compose.yml" -f "$DIR/override.yml"
+
+  timeout 75 docker compose "$@" up -d >/dev/null 2>"$DIR/up.err"
+  assert_rc "health $MODE: 'compose up -d' came up" "0" "$?"
+
+  # The status Docker reads from the shipped healthcheck, not a call of our own.
+  for i in $(seq 1 40); do
+    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no healthcheck{{end}}' "$C" 2>/dev/null)"
+    case "$health" in healthy | "no healthcheck") break ;; esac
+    sleep 1
+  done
+  assert_eq "health $MODE: Docker calls berm healthy" "healthy" "$health"
+  assert_healthz "health $MODE: healthz says healthy" 0 "berm: healthy" docker exec "$C" berm healthz
+  assert_eq "health $MODE: and the app has its secret" "$(sha_of "$V_SHIPPED")" "$(docker exec "$APP" probe sha256 /run/berm/pgpass 2>/dev/null)"
+
+  mv "$DIR/secrets/age/default.key" "$DIR/default.key.away"
+  assert_healthz "health $MODE: key moved away" 1 "berm: unhealthy: berm's key is missing: /run/berm/age/default.key" docker exec "$C" berm healthz
+  mv "$DIR/default.key.away" "$DIR/secrets/age/default.key"
+  assert_healthz "health $MODE: key put back" 0 "berm: healthy" docker exec "$C" berm healthz
+
+  docker compose "$@" down -v --timeout 20 >/dev/null 2>&1 || true
+  rm -rf "$DIR"
+}
+
+# assert_healthz polls a healthz command until it exits as expected and says the
+# expected words, for the six seconds berm has to notice a change.
+assert_healthz() { # desc expected-rc needle command...
+  local desc="$1" want="$2" needle="$3" i out rc
+  shift 3
+  for i in 1 2 3 4 5 6; do
+    out="$("$@" 2>&1)"
+    rc=$?
+    if [ "$rc" = "$want" ] && printf '%s\n' "$out" | grep -qF -- "$needle"; then
+      pass "$desc: $(printf '%s' "$out" | head -1)"
+      return
+    fi
+    sleep 1
+  done
+  fail "$desc" "rc $rc: $out"
+}
+
 # --- main ------------------------------------------------------------------
 
 main() {
@@ -666,6 +749,7 @@ main() {
   phase_staleness
   phase_no_leak
   phase_volume_compose
+  phase_shipped_health
 
   log "RESULT"
   printf 'PASS=%d FAIL=%d\n' "$PASS" "$FAIL"
