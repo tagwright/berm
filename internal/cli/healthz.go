@@ -14,6 +14,10 @@ import (
 	"github.com/tagwright/berm/internal/daemon"
 )
 
+// oldHeartbeatPath is where the heartbeat was up to 00.01.00b4. Compose files from
+// then may pass it to healthz, and the daemon writes nothing there any more.
+const oldHeartbeatPath = "/run/berm-health/heartbeat"
+
 // Healthz is the liveness probe behind `berm healthz`, meant to be run as a
 // container healthcheck from inside the daemon's own container (the distroless
 // image has no shell, so the check must be the berm binary itself). It reads the
@@ -45,6 +49,9 @@ import (
 // surface a secret value. Its output names only paths, durations, container,
 // service and class tokens, and the error of a runtime that does not answer.
 func Healthz(w io.Writer, path string, staleAfter time.Duration, now time.Time) error {
+	if path == oldHeartbeatPath {
+		path = daemon.DefaultHeartbeatPath
+	}
 	keys, kerr := daemon.ReadKeyErrors(path)
 	if kerr != nil {
 		fmt.Fprintf(w, "berm: unhealthy: the key report beside %s is unreadable: %v\n", path, kerr)

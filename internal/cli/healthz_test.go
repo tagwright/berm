@@ -48,6 +48,24 @@ func TestHealthzFreshIsHealthy(t *testing.T) {
 	}
 }
 
+// TestHealthzOldHeartbeatPath pins that a healthcheck written for an earlier
+// berm, which names the path the heartbeat had then, looks where it is written
+// now. The clock is a day ahead, so the answer names the path whether or not a
+// berm runs here.
+func TestHealthzOldHeartbeatPath(t *testing.T) {
+	var buf bytes.Buffer
+	err := Healthz(&buf, "/run/berm-health/heartbeat", healthzStaleAfter, time.Now().Add(24*time.Hour))
+	if err == nil || !strings.Contains(buf.String(), "heartbeat at "+daemon.DefaultHeartbeatPath) {
+		t.Errorf("the old path: %q (err %v), want a look at %s", buf.String(), err, daemon.DefaultHeartbeatPath)
+	}
+	// No other path is changed.
+	other := filepath.Join(t.TempDir(), "heartbeat")
+	buf.Reset()
+	if err := Healthz(&buf, other, healthzStaleAfter, time.Now()); err == nil || !strings.Contains(buf.String(), "heartbeat at "+other) {
+		t.Errorf("another path: %q (err %v), want a look at %s", buf.String(), err, other)
+	}
+}
+
 // TestHealthzStaleIsUnhealthy pins the stale path: a heartbeat older than the
 // threshold returns an error (nonzero exit) and says so.
 func TestHealthzStaleIsUnhealthy(t *testing.T) {

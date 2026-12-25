@@ -315,7 +315,12 @@ not a secret, so it lives well away from the socket, the age key, and any shared
 volume. `/dev/shm` is memory that Docker and Podman give every container, and it
 is writable under `read_only: true` too, so it needs no mount of its own. (Up to
 00.01.00b4 the heartbeat was in `/run/berm-health`, which needed a tmpfs mount. A
-file that still has that mount works, and you can take it out.)
+file that still has that mount works, also when its healthcheck names
+`--heartbeat /run/berm-health/heartbeat`. You can take both out.)
+
+berm wants an ipc namespace of its own, which it has unless you say otherwise.
+With `ipc: host`, `/dev/shm` is the host's, and two berms that share one overwrite
+each other's report, so one that is stuck can read healthy.
 
 **The probe.** `berm healthz` exits 0 only when the heartbeat is fresh (younger
 than `--stale-after`, three reconcile intervals by default) and no fault stands.
